@@ -17,18 +17,12 @@ auditConfig:
   ignoreGhsas:
     - GHSA-hp3w-g68c-fv3c
     - GHSA-gcqx-w48m-w2h4
-minimumReleaseAgeExclude:
-  - '@aws-sdk/client-bedrock-agent-runtime@3.1172.0'
-  - '@aws-sdk/client-bedrock-agent@3.1172.0'
-  - '@aws-sdk/client-bedrock-runtime@3.1172.0'
-  - '@aws-sdk/client-dynamodb@3.1172.0'
-  - '@aws-sdk/client-s3@3.1172.0'
-  - '@aws-sdk/client-ssm@3.1172.0'
-  - '@aws-sdk/lib-dynamodb@3.1172.0'
-  - '@aws-sdk/middleware-sdk-s3@3.972.90'
-  - '@aws-sdk/token-providers@3.1172.0'
+
+# Patched versions of dependencies the tools bring in, for advisories their own ranges do not reach: cross-spawn
+# through eslint and execa, glob and minimatch through jest's coverage (test-exclude). pnpm matches the range a
+# package asks for, not a version another override chose, so each package has one entry covering all its advisories.
+# Remove each once nothing asks for an affected version.
 overrides:
-  '@vitest/mocker@>=2.1.0-beta.7 <4.1.12': '>=4.1.12'
-  '@vitest/mocker@>=4.1.11 <4.1.12': '>=4.1.12'
-  'glob@>=9.0.0 <=14.0.1': '^14.0.2'
+  'cross-spawn@>=7.0.0 <7.1.0': '^7.1.0'
+  'glob@>=9.0.0 <=14.0.5': '^14.0.6'
   'minimatch@>=7.0.0 <11.0.1': '^11.0.1'

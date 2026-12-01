@@ -9,7 +9,7 @@ project is for is in [project.md](project.md); what is deployed, in [architectur
 | --------------------- | -------------------------------------------------------------------------------------------------------------------------- |
 | Language              | TypeScript `~5.9.3`, strict in both packages                                                                               |
 | Runtime               | Node.js 24: Lambda's `nodejs24.x` on arm64, CodeBuild and GitHub Actions                                                   |
-| Package manager       | pnpm through Corepack, at the version `packageManager` pins in `package.json` (12.15.0)                                    |
+| Package manager       | pnpm through Corepack, at the version `packageManager` pins in `package.json` (12.25.1)                                    |
 | Infrastructure        | AWS CDK: `aws-cdk-lib` `^2.269.0`, the `aws-cdk` CLI `^2.1141.0`, `constructs` `^10.8.0`                                   |
 | Infrastructure checks | `cdk-nag` `^3.0.2`: the AwsSolutions pack, as a CDK validation plugin in the tests                                         |
 | API                   | Hono `^4.12.27`, run by `@hono/aws-lambda` in Lambda and `@hono/node-server` locally                                       |
