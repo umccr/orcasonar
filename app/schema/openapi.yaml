@@ -546,7 +546,7 @@ components:
         guardrailInterventions:
           {
             type: integer,
-            description: 'Answers the guardrail blocked; masked ones are not counted',
+            description: 'Exchanges in which the guardrail blocked the question or replaced the answer; masked ones are not counted',
           }
         costUsd: { type: number }
     AuditUsage:

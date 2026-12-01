@@ -18,8 +18,8 @@ export type AnswerEvent =
 export type GuardrailAction = 'blocked' | 'masked';
 
 /**
- * What the guardrail did to an answer, as the records and the audit log keep it: `intervened` when it blocked one,
- * `masked` when it only masked values in it.
+ * What the guardrail did to an exchange, as the records and the audit log keep it: `intervened` when it blocked the
+ * question or the answer, `masked` when it only masked values in the answer.
  */
 export type GuardrailOutcome = 'none' | 'masked' | 'intervened';
 
