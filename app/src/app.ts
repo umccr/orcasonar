@@ -3,6 +3,7 @@ import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import { streamSSE } from 'hono/streaming';
 import { z } from 'zod';
+import type { ErrorCode } from './lib/errors';
 import { ApiError, errorDetail, invalidRequest } from './lib/errors';
 import { newId } from './lib/ids';
 import type { Place } from './lib/pages';
@@ -17,7 +18,8 @@ import {
   auditWindow,
   usageByCaller,
 } from './services/audit';
-import type { Budget } from './services/budget';
+import type { Budget, Hold } from './services/budget';
+import { OverBudgetError } from './services/budget';
 import type { Caller, ChatDeps, ChatEvent, ChatRequest, ChatResult } from './services/chat';
 import { answerQuestion } from './services/chat';
 import { parseDocumentId } from './services/documents';
@@ -290,9 +292,40 @@ export const createApp = (deps: AppDeps) => {
   app.notFound((c) => c.json(new ApiError(404, 'not-found', 'No such endpoint.').body(), 404));
 
   /**
+   * An exchange that got no answer goes in the audit log as `failed`, with the code the client saw. An entry that
+   * cannot be saved is logged, and changes nothing for the client.
+   */
+  const auditFailure = async (
+    request: Pick<ChatRequest, 'caller' | 'question' | 'sites' | 'conversationId' | 'exchangeId'>,
+    code: ErrorCode
+  ): Promise<void> => {
+    try {
+      await deps.audit.put({
+        exchangeId: request.exchangeId,
+        conversationId: request.conversationId,
+        at: deps.clock().toISOString(),
+        callerId: request.caller.id,
+        email: request.caller.email,
+        clientId: request.caller.clientId,
+        question: request.question,
+        sites: request.sites,
+        outcome: 'failed',
+        errorCode: code,
+      });
+    } catch (saving) {
+      deps.log({
+        outcome: 'write-error',
+        write: 'audit',
+        exchangeId: request.exchangeId,
+        ...errorDetail(saving, [request.question]),
+      });
+    }
+  };
+
+  /**
    * A failed answer as the client sees it, streamed or not: an ApiError as it is, and anything else, such as Bedrock
    * refusing or throttling, as `503 unavailable`. What failed is logged, without the question, and the exchange goes
-   * in the audit log with its code. An audit entry that cannot be saved is logged, and changes nothing for the client.
+   * in the audit log with its code.
    */
   const answerFailure = async (
     error: unknown,
@@ -309,27 +342,7 @@ export const createApp = (deps: AppDeps) => {
       code: failure.code,
       ...(error instanceof ApiError ? {} : errorDetail(error, [request.question])),
     });
-    try {
-      await deps.audit.put({
-        exchangeId: request.exchangeId,
-        conversationId: request.conversationId,
-        at: deps.clock().toISOString(),
-        callerId: request.caller.id,
-        email: request.caller.email,
-        clientId: request.caller.clientId,
-        question: request.question,
-        sites: request.sites,
-        outcome: 'failed',
-        errorCode: failure.code,
-      });
-    } catch (saving) {
-      deps.log({
-        outcome: 'write-error',
-        write: 'audit',
-        exchangeId: request.exchangeId,
-        ...errorDetail(saving, [request.question]),
-      });
-    }
+    await auditFailure(request, failure.code);
     return failure;
   };
 
@@ -351,17 +364,33 @@ export const createApp = (deps: AppDeps) => {
     const caller = callerFrom(c, deps.devCaller);
     const body = await parseBody(c, ChatBody);
     const chat: ChatDeps = { ...deps, answerer: deps.answerer() };
-    const conversationId = body.conversationId ?? newId('c');
-    const exchangeId = newId('x');
-    // Last before answering: from here, answering the question settles what is held.
-    const hold = await deps.budget.reserve(caller.id);
-    const request: ChatRequest = {
+    const asked = {
       caller,
       question: body.query,
       sites: body.sites,
-      conversationId,
+      conversationId: body.conversationId ?? newId('c'),
+      exchangeId: newId('x'),
+    };
+    // Last before answering: from here, answering the question settles what is held. A refusal is logged with the limit
+    // that refused it, which the alarm on the team's allowance counts, and kept in the audit log like a failed answer.
+    let hold: Hold;
+    try {
+      hold = await deps.budget.reserve(caller.id);
+    } catch (error) {
+      if (error instanceof OverBudgetError) {
+        deps.log({
+          outcome: 'over-budget',
+          exchangeId: asked.exchangeId,
+          caller: caller.id,
+          limit: error.limit,
+        });
+        await auditFailure(asked, error.code);
+      }
+      throw error;
+    }
+    const request: ChatRequest = {
+      ...asked,
       continuing: body.conversationId !== undefined,
-      exchangeId,
       hold,
     };
 

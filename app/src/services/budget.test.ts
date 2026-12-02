@@ -1,7 +1,7 @@
 import { ApiError } from '../lib/errors';
 import { MemorySpendStore } from '../testing/fakes';
 import type { Hold } from './budget';
-import { allowance, ANSWER_HOLD_USD, Budget, spendKeys } from './budget';
+import { allowance, ANSWER_HOLD_USD, Budget, OverBudgetError, spendKeys } from './budget';
 
 const limits = { monthlyUsd: 50, callerDailyUsd: 0.4 };
 // 12 October in Melbourne: 20 days left in October, today included.
@@ -71,7 +71,8 @@ describe('Budget', () => {
     await store.add(spendKeys('reader-1', now), 0.41);
     const error = await budget.reserve('reader-1').catch((caught: unknown) => caught);
     expect(error).toBeInstanceOf(ApiError);
-    expect(error).toMatchObject({ status: 429, code: 'over-budget' });
+    expect(error).toBeInstanceOf(OverBudgetError);
+    expect(error).toMatchObject({ status: 429, code: 'over-budget', limit: 'caller' });
     expect((error as ApiError).retryAfter).toBeGreaterThan(0);
     await expect(budget.reserve('reader-2')).resolves.toMatchObject({ usd: ANSWER_HOLD_USD });
   });
@@ -100,7 +101,7 @@ describe('Budget', () => {
     await store.add(spendKeys('reader-0', now), 2.45);
     await budget.reserve('reader-1');
     const error = await budget.reserve('reader-2').catch((caught: unknown) => caught);
-    expect(error).toMatchObject({ status: 429, code: 'over-budget' });
+    expect(error).toMatchObject({ status: 429, code: 'over-budget', limit: 'team' });
     expect((error as ApiError).message).toContain('for everyone');
   });
 });

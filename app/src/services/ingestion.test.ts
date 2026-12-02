@@ -45,6 +45,14 @@ const jobs = (statuses: Record<string, JobStatus> = {}, running = false) => ({
 });
 
 const CHANGE = { at: '2026-10-12T00:00:00Z', revision: 'event-1' };
+/** What a job that indexed every page with its metadata reports. */
+const COUNTS = {
+  documentsScanned: 184,
+  documentsIndexed: 7,
+  documentsDeleted: 0,
+  documentsFailed: 0,
+  metadataMissing: 0,
+};
 const NEWER = { at: '2026-10-12T00:00:00Z', revision: 'event-2' };
 
 describe('runIngestion', () => {
@@ -69,12 +77,37 @@ describe('runIngestion', () => {
     const state = memoryState(CHANGE);
     const ingestion = jobs();
     await runIngestion(state, ingestion, () => undefined);
-    ingestion.statuses['job-1'] = { state: 'complete', detail: { documentsFailed: 0 } };
+    ingestion.statuses['job-1'] = { state: 'complete', counts: COUNTS };
     const logs: Record<string, unknown>[] = [];
     expect(await runIngestion(state, ingestion, (entry) => logs.push(entry))).toBe('up-to-date');
     expect(state.staleMark).toBeNull();
     expect(state.startedJob).toBeNull();
-    expect(logs).toContainEqual({ outcome: 'job-complete', jobId: 'job-1', documentsFailed: 0 });
+    expect(logs).toContainEqual({ outcome: 'job-complete', jobId: 'job-1', ...COUNTS });
+  });
+
+  // The same documents would fail again, so the mark is cleared; the counts in the log show what was left out.
+  test('logs what a job that completed with failures left out, with the reasons, and clears the mark', async () => {
+    const state = memoryState(CHANGE);
+    const ingestion = jobs();
+    await runIngestion(state, ingestion, () => undefined);
+    ingestion.statuses['job-1'] = {
+      state: 'complete',
+      counts: { ...COUNTS, documentsFailed: 1, metadataMissing: 184 },
+      reasons: ['docs/platform/big.md: file too large'],
+    };
+    const logs: Record<string, unknown>[] = [];
+    expect(await runIngestion(state, ingestion, (entry) => logs.push(entry))).toBe('up-to-date');
+    expect(logs).toEqual([
+      {
+        outcome: 'job-complete',
+        jobId: 'job-1',
+        ...COUNTS,
+        documentsFailed: 1,
+        metadataMissing: 184,
+        reasons: ['docs/platform/big.md: file too large'],
+      },
+    ]);
+    expect(state.staleMark).toBeNull();
   });
 
   test('keeps a newer change, even in the same second, and starts a job for it', async () => {
@@ -82,7 +115,7 @@ describe('runIngestion', () => {
     const ingestion = jobs();
     await runIngestion(state, ingestion, () => undefined);
     await state.mark(NEWER);
-    ingestion.statuses['job-1'] = { state: 'complete' };
+    ingestion.statuses['job-1'] = { state: 'complete', counts: COUNTS };
     expect(await runIngestion(state, ingestion, () => undefined)).toBe('started');
     expect(state.staleMark).toEqual(NEWER);
     expect(state.startedJob).toEqual({ jobId: 'job-2', revision: 'event-2' });

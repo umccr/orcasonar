@@ -34,7 +34,7 @@ check flags answers the passages do not support.
 | Sources   | the documentation docs.umccr.org exports, in one data source, `docs`                                              | OrcaBus API docs, OrcaHouse schemas, OrcaBus APIs, each with its own access rules              |
 | Modes     | Ask, answered by Claude; Search, passages without a model                                                         | Plan: Claude with agentic retrieval, at about three times the cost of Ask                      |
 | Endpoints | `/chat`, `/chat/history`, `/search`, `/documents/{id}`, `/feedback`, `/audit/*`; `/health` and the API docs, open | `/sources`, what is indexed; `/usage`, the caller's allowance left today                       |
-| Watching  | alarms on one alerts topic per stage, and the AWS Budgets backstop                                                | a Synthetics canary                                                                            |
+| Watching  | alarms in CloudWatch, the team's spent allowance on the alerts Slack channel, and the AWS Budgets backstop        | a Synthetics canary                                                                            |
 
 ## Where it fits
 
@@ -103,7 +103,7 @@ prod, for pilot users ([deploy.md](deploy.md#step-7-prod)), with the open items 
 | Open item                                                                                                                            | Where it is decided                                            |
 | ------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------- |
 | An administrator accepts the Claude model agreements in prod. Until then every answer fails; search works.                           | [deploy.md](deploy.md#model-access)                            |
-| A team address or a Slack channel hears the alerts; nobody subscribes to the alerts topic yet.                                       | `ALERT_EMAILS`, or AWS Chatbot ([deploy.md](deploy.md#alerts)) |
+| A team address or the Slack channel hears the AWS Budgets backstop's notices; nobody subscribes to the budget topic yet.             | `ALERT_EMAILS`, or AWS Chatbot ([deploy.md](deploy.md#alerts)) |
 | An organisation administrator sets Bedrock's data-retention mode to `none`, with an SCP; it is `inherit` in dev.                     | [deploy.md](deploy.md#data-retention)                          |
 | Whether the budget backstop sees Claude's cost, which AWS Marketplace bills under the model's name.                                  | the `Budget` in `stateless-stack.ts`                           |
 | `MIN_SCORE`, below which passages are left out, is tuned on real questions; unset, every passage counts.                             | the chat function's environment                                |
@@ -132,4 +132,4 @@ prod, for pilot users ([deploy.md](deploy.md#step-7-prod)), with the open items 
 | stale mark          | the note in the table that documents changed since the index was last brought up to date                           |
 | beta, prod          | the stages; beta runs in the dev account                                                                           |
 | stateful, stateless | the two stacks in each stage: the data, and everything else                                                        |
-| alerts topic        | the SNS topic that every alarm and the budget's notices go to                                                      |
+| alerts channel      | `AwsChatBotTopic-alerts`, each account's SNS topic that AWS Chatbot posts to Slack                                 |

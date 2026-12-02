@@ -1,4 +1,6 @@
 import { CognitoJwtVerifier } from 'aws-jwt-verify';
+import { cognitoClaims } from '../aws/cognito';
+import { log } from '../lib/log';
 import { createAuthorizer } from '../services/authorizer';
 
 const clientIds = (process.env.CLIENT_IDS ?? '')
@@ -14,13 +16,7 @@ const verifier = CognitoJwtVerifier.create({
   clientId: clientIds,
 });
 
-export const handler = createAuthorizer(async (token) => {
-  const payload = await verifier.verify(token);
-  const email = payload['email'];
-  return {
-    sub: payload.sub,
-    aud: String(payload.aud),
-    email: typeof email === 'string' ? email : undefined,
-    groups: payload['cognito:groups'] ?? [],
-  };
-});
+export const handler = createAuthorizer(
+  cognitoClaims((token) => verifier.verify(token)),
+  log
+);

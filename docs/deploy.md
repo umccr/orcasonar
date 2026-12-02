@@ -14,7 +14,7 @@ from `umccr/docs-platform`, whose guide is
 | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------- | ------------------------------------------------------------ |
 | The toolchain stacks `OrcaSonarStatefulStack` and `OrcaSonarStatelessStack` (`infrastructure/toolchain/`): the pipelines `UMCCR-OrcaSonarStateful` and `UMCCR-OrcaSonarStateless`        | toolchain        | `cdk deploy` once by hand; then each pipeline updates itself |
 | The stateful stack: the Sonar KMS key (`alias/orcasonar`), both buckets, table `OrcaSonarTable-<stage>`, knowledge base and guardrail `orcasonar-<stage>`, the `/orcasonar/*` parameters | dev (beta), prod | the stateful pipeline; beta also by hand                     |
-| The stateless stack: the API at `sonar.<stage zone>` with WAF, the six functions, budget `orcasonar-bedrock-<stage>` with its action, the alarms and the alerts topic                    | dev (beta), prod | the stateless pipeline; beta also by hand                    |
+| The stateless stack: the API at `sonar.<stage zone>` with WAF, the six functions, budget `orcasonar-bedrock-<stage>` with its action, the alarms and the budget topic                    | dev (beta), prod | the stateless pipeline; beta also by hand                    |
 
 The stage stacks have the same CloudFormation names in every account, `UMCCR-OrcaSonarStatefulStack` and
 `UMCCR-OrcaSonarStatelessStack`. `cdk deploy` selects them by construct path, such as
@@ -254,15 +254,19 @@ aws apigateway get-account --query cloudwatchRoleArn --output text   # None: not
 
 ### Alerts
 
-Every alarm, and the budget's notices, go to one SNS topic in each stage: the stateless stack's `AlertsTopicArn`
-output. Nobody hears them until someone subscribes, so before prod do one of these:
+Only `TeamAllowanceSpentAlarm` notifies anyone, as it fires and as it clears. It publishes to the stage account's
+`AwsChatBotTopic-alerts`, which AWS Chatbot posts to the alerts Slack channel (`alerts-dev` in dev, `alerts-prod` in
+prod). That topic was made by hand and is shared with OrcaBus: the stack names it but never sets its policy, whose
+default statement already lets the account's alarms publish. Every other alarm notifies no one; its state is in
+CloudWatch, and the logs and the audit log say what failed ([runbook](runbook.md#an-alarm-fired)).
 
-- **Email**: add a team address, not a person's, to the stage's `ALERT_EMAILS` in `infrastructure/stage/config.ts`.
-  After the deploy, the address must confirm the subscription before it hears anything.
-- **Slack**: in the stage account's AWS Chatbot console, add the topic to the Slack channel configuration that should
-  hear it.
+The AWS Budgets backstop's notices go to the stack's own topic, the `BudgetTopicArn` output, not to the channel's: AWS
+Budgets may not publish there, and a budget's subscribers cannot change without replacing it. Nobody hears them until
+one of these:
 
-The [verification checklist](#verification-checklist) then checks that an alarm reaches someone.
+- **Email**: a team address, not a person's, in the stage's `ALERT_EMAILS` in `infrastructure/stage/config.ts`. After
+  the deploy, the address must confirm the subscription before it hears anything.
+- **Slack**: in the stage account's AWS Chatbot console, add the budget topic to the alerts channel's configuration.
 
 ## Step 2: Pre-flight checks
 
@@ -527,9 +531,9 @@ Before calling a stage done:
 - [ ] The alarms exist and are `OK`:
       `aws cloudwatch describe-alarms --alarm-name-prefix UMCCR-OrcaSonar --query 'MetricAlarms[].[AlarmName, StateValue]'`
       in the stage account.
-- [ ] An alarm reaches the alerts topic's subscribers ([alerts](#alerts)), as it fires and as it returns to `OK` at
-      its next evaluation:
-      `aws cloudwatch set-alarm-state --alarm-name <one of them> --state-value ALARM --state-reason 'Checking alerts'`
+- [ ] `TeamAllowanceSpentAlarm` reaches the alerts Slack channel ([alerts](#alerts)), as it fires and as it returns
+      to `OK` at its next evaluation:
+      `aws cloudwatch set-alarm-state --alarm-name <its name> --state-value ALARM --state-reason 'Checking alerts'`
 
 ## Troubleshooting
 

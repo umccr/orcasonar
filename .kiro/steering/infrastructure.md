@@ -42,13 +42,12 @@ The CDK app is CommonJS, run by ts-node, and tested with Jest and cdk-nag. Run `
   v3 acknowledgements.
 - **Tests** build both stage stacks for beta and prod and assert on the templates: only the open routes and CORS
   preflight are unauthenticated, the chat role can call only the `au.` profiles, the WAF body rules only count, and
-  every alarm notifies the alerts topic.
+  only `TeamAllowanceSpentAlarm` notifies, on the account's hand-made `AwsChatBotTopic-alerts`.
 
 ## Deliberate, though it can look wrong
 
 Do not "fix" these without checking `docs/tech.md#deliberate-though-it-can-look-wrong` and asking the user.
 
-- The alerts topic's construct ID is `BudgetTopic` (renaming replaces the topic, the budget and its action).
 - The two default gateway responses keep their original construct IDs (replacing one resets it).
 - The `docs` data source has no `metadataFilesPrefix` (with one, metadata is looked up in the wrong place).
 - The data source names `bucketOwnerAccountId` for a bucket in its own account (the connector refuses null).

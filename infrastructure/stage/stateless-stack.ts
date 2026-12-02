@@ -46,7 +46,7 @@ import {
 import { ARecord, HostedZone, RecordTarget } from 'aws-cdk-lib/aws-route53';
 import { ApiGatewayDomain } from 'aws-cdk-lib/aws-route53-targets';
 import { Bucket } from 'aws-cdk-lib/aws-s3';
-import { Topic } from 'aws-cdk-lib/aws-sns';
+import { ITopic, Topic } from 'aws-cdk-lib/aws-sns';
 import { EmailSubscription } from 'aws-cdk-lib/aws-sns-subscriptions';
 import { StringParameter } from 'aws-cdk-lib/aws-ssm';
 import { CfnWebACL, CfnWebACLAssociation } from 'aws-cdk-lib/aws-wafv2';
@@ -60,6 +60,7 @@ import {
 } from '../shared/platform';
 import { openApiDocument, SCHEMA_PATH, swaggerUiPage } from './api-docs';
 import {
+  ALERTS_CHANNEL_TOPIC_NAME,
   API_BASE_PATH,
   API_DOMAIN_PREFIX,
   APP_ROOT,
@@ -213,8 +214,8 @@ const staticGet = (
  *
  * Only routes that need a token reach a function: the open ones are answered by API Gateway from mock integrations.
  * A REST API rather than the HTTP API OrcaBus services use, because HTTP APIs cannot stream and stop at 30 seconds.
- * The functions run outside the VPC: they call nothing but AWS APIs. Every alarm, and the budget's notices, go to one
- * alerts topic.
+ * The functions run outside the VPC: they call nothing but AWS APIs. Only the team's spent allowance notifies anyone,
+ * on the account's alerts Slack channel; the other alarms change state in CloudWatch only.
  */
 export class OrcaSonarStatelessStack extends Stack {
   constructor(scope: Construct, id: string, props: OrcaSonarStatelessStackProps) {
@@ -339,19 +340,16 @@ export class OrcaSonarStatelessStack extends Stack {
       },
     });
 
-    const alerts = this.alertsTopic(props);
     const api = this.api(props, { chat, query, audit, authorizerFunction, domainName });
     this.firewall(api);
     this.ingestion(props, { table, ingestBucket, knowledgeBaseArn, knowledgeBaseId });
-    this.budget(props, chat.role as Role, alerts);
-    this.alarms(api, { chat, query, audit });
-
-    // Every alarm tells the alerts topic when it fires and when it clears.
-    const notify = new SnsAction(alerts);
-    for (const alarm of this.node.findAll().filter((child) => child instanceof Alarm)) {
-      alarm.addAlarmAction(notify);
-      alarm.addOkAction(notify);
-    }
+    this.budget(props, chat.role as Role, this.budgetTopic(props));
+    const channel = Topic.fromTopicArn(
+      this,
+      'AlertsChannelTopic',
+      this.formatArn({ service: 'sns', resource: ALERTS_CHANNEL_TOPIC_NAME })
+    );
+    this.alarms(api, { chat, query, audit }, channel);
 
     new StringParameter(this, 'ApiUrlParameter', {
       parameterName: SSM_PARAMETERS.apiUrl,
@@ -612,12 +610,16 @@ export class OrcaSonarStatelessStack extends Stack {
 
   /**
    * The API's alarms. The functions answer their own errors, a streamed answer's after its 200 has gone, so Lambda
-   * errors count only crashes and timeouts. Failed answers are counted from the outcomes the chat function logs, and
-   * failed searches, documents and feedback from the API's 5XX responses.
+   * errors count only crashes and timeouts. Failed answers and the team's spent allowance are counted from the outcomes
+   * the chat function logs, and failed searches, documents and feedback from the API's 5XX responses.
+   *
+   * Only the team's spent allowance, a cost leaving its bounds, tells `channel` as it fires and as it clears. The rest
+   * notify no one: their state is in CloudWatch, and the logs, and the audit log for answers, say what failed.
    */
   private alarms(
     api: RestApi,
-    fns: { chat: NodejsFunction; query: NodejsFunction; audit: NodejsFunction }
+    fns: { chat: NodejsFunction; query: NodejsFunction; audit: NodejsFunction },
+    channel: ITopic
   ): void {
     for (const [name, fn] of Object.entries({
       Chat: fns.chat,
@@ -658,6 +660,21 @@ export class OrcaSonarStatelessStack extends Stack {
       threshold: 1,
       period: Duration.hours(1),
     });
+    const teamAllowanceSpent = this.outcomeAlarm('TeamAllowanceSpent', fns.chat, {
+      description:
+        "OrcaSonar's team allowance for today is spent: every reader is refused answers until midnight in " +
+        'Melbourne. The chat function logs each refusal as outcome over-budget with limit team, and the audit ' +
+        'log keeps it as a failed exchange with error code over-budget.',
+      pattern: FilterPattern.all(
+        outcome('over-budget'),
+        FilterPattern.stringValue('$.limit', '=', 'team')
+      ),
+      threshold: 1,
+      period: Duration.hours(1),
+    });
+    const notify = new SnsAction(channel);
+    teamAllowanceSpent.addAlarmAction(notify);
+    teamAllowanceSpent.addOkAction(notify);
 
     new Alarm(this, 'ApiServerErrorsAlarm', {
       alarmDescription:
@@ -676,7 +693,7 @@ export class OrcaSonarStatelessStack extends Stack {
     name: string,
     fn: NodejsFunction,
     options: { description: string; pattern: IFilterPattern; threshold: number; period: Duration }
-  ): void {
+  ): Alarm {
     const logged = new MetricFilter(this, `${name}Metric`, {
       logGroup: fn.logGroup,
       metricNamespace: 'OrcaSonar',
@@ -684,7 +701,7 @@ export class OrcaSonarStatelessStack extends Stack {
       filterPattern: options.pattern,
       metricValue: '1',
     });
-    new Alarm(this, `${name}Alarm`, {
+    return new Alarm(this, `${name}Alarm`, {
       alarmDescription: options.description,
       metric: logged.metric({ period: options.period, statistic: Stats.SUM }),
       threshold: options.threshold,
@@ -791,11 +808,11 @@ export class OrcaSonarStatelessStack extends Stack {
   }
 
   /**
-   * Where every alarm, and the budget's notices, go. Subscribe a team address by email (`alertEmails` in config.ts), or
-   * add the topic to the account's AWS Chatbot channel for Slack (docs/deploy.md). The construct ID is kept from when
-   * the topic carried only the budget's notices, so that neither it nor the budget and action naming it are replaced.
+   * Where the budget's notices go, and only they: a team address subscribes by email (`alertEmails` in config.ts). Not
+   * the alerts channel's topic, which AWS Budgets may not publish to, and a budget's subscribers cannot change without
+   * replacing it. The construct ID is kept, so that neither the topic nor the budget and action naming it are replaced.
    */
-  private alertsTopic(props: OrcaSonarStatelessStackProps): Topic {
+  private budgetTopic(props: OrcaSonarStatelessStackProps): Topic {
     const topic = new Topic(this, 'BudgetTopic', {
       displayName: 'OrcaSonar alerts',
       enforceSSL: true,
@@ -808,27 +825,17 @@ export class OrcaSonarStatelessStack extends Stack {
         conditions: { StringEquals: { 'aws:SourceAccount': this.account } },
       })
     );
-    // The topic's own policy replaces SNS's default one, which let the account's alarms publish.
-    const alarms = `arn:${Aws.PARTITION}:cloudwatch:${this.region}:${this.account}:alarm:*`;
-    topic.addToResourcePolicy(
-      new PolicyStatement({
-        actions: ['sns:Publish'],
-        principals: [new ServicePrincipal('cloudwatch.amazonaws.com')],
-        resources: [topic.topicArn],
-        conditions: { ArnLike: { 'aws:SourceArn': alarms } },
-      })
-    );
     for (const address of props.alertEmails) {
       topic.addSubscription(new EmailSubscription(address));
     }
-    new CfnOutput(this, 'AlertsTopicArn', { value: topic.topicArn });
+    new CfnOutput(this, 'BudgetTopicArn', { value: topic.topicArn });
     return topic;
   }
 
   /**
    * The backstop behind the budget the chat Lambda enforces itself: an AWS Budgets limit on Bedrock spend that, when
    * actual spend passes it, attaches a policy denying Bedrock to the chat role. Budgets data updates only a few times
-   * a day, so the Lambda's own ledger is the real control. Its notices go to the alerts topic.
+   * a day, so the Lambda's own ledger is the real control. Its notices go to the budget topic.
    */
   private budget(props: OrcaSonarStatelessStackProps, chatRole: Role, topic: Topic): void {
     const budget = new CfnBudget(this, 'Budget', {

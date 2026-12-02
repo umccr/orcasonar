@@ -7,16 +7,13 @@ import { DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
 import type { AppDeps } from '../app';
 import type { Env } from '../config/env';
 import { corsOrigins } from '../config/env';
+import { log } from '../lib/log';
 import { Budget } from '../services/budget';
 import type { Guardrail } from './bedrock';
 import { BedrockAnswerer, KnowledgeBaseRetriever } from './bedrock';
 import { DynamoAuditStore, DynamoConversationStore, DynamoSpendStore } from './dynamodb';
 import { S3DocumentStore, S3RecordStore } from './s3';
 import { cachedParameter } from './ssm';
-
-/** Log lines are JSON, and never carry a question or an answer. */
-export const log = (entry: Record<string, unknown>) =>
-  console.log(JSON.stringify({ at: new Date().toISOString(), ...entry }));
 
 export const documentClient = () =>
   DynamoDBDocumentClient.from(new DynamoDBClient({}), {

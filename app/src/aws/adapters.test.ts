@@ -1,3 +1,4 @@
+import { createSign, generateKeyPairSync } from 'node:crypto';
 import { BedrockAgentClient, GetIngestionJobCommand } from '@aws-sdk/client-bedrock-agent';
 import { BedrockAgentRuntimeClient, RetrieveCommand } from '@aws-sdk/client-bedrock-agent-runtime';
 import { BedrockRuntimeClient, ConverseStreamCommand } from '@aws-sdk/client-bedrock-runtime';
@@ -13,10 +14,14 @@ import {
   TransactWriteCommand,
 } from '@aws-sdk/lib-dynamodb';
 import { mockClient } from 'aws-sdk-client-mock';
+import { CognitoJwtVerifier } from 'aws-jwt-verify';
+import { FetchError, ParameterValidationError } from 'aws-jwt-verify/error';
+import { SimpleJwksCache } from 'aws-jwt-verify/jwk';
 import { ApiError } from '../lib/errors';
 import type { AnswerEvent } from '../services/answer';
 import type { AuditEntry } from '../services/stores';
 import { BedrockAnswerer, KnowledgeBaseIngestion, KnowledgeBaseRetriever } from './bedrock';
+import { cognitoClaims, refusalReason } from './cognito';
 import {
   AUDIT_CALLER_INDEX,
   AUDIT_INDEX,
@@ -613,7 +618,6 @@ describe('KnowledgeBaseIngestion', () => {
     ['STARTING', { state: 'running' }],
     ['IN_PROGRESS', { state: 'running' }],
     ['STOPPING', { state: 'running' }],
-    ['COMPLETE', { state: 'complete', detail: { documentsFailed: 2 } }],
     ['FAILED', { state: 'failed', detail: { status: 'FAILED', reasons: ['Access denied'] } }],
     ['STOPPED', { state: 'failed', detail: { status: 'STOPPED', reasons: ['Access denied'] } }],
   ] as const)('reads a %s job as %j', async (status, expected) => {
@@ -632,6 +636,48 @@ describe('KnowledgeBaseIngestion', () => {
     });
   });
 
+  test('counts what a completed job indexed, and the pages it read without their metadata', async () => {
+    bedrock.on(GetIngestionJobCommand).resolves({
+      ingestionJob: {
+        status: 'COMPLETE',
+        statistics: {
+          numberOfDocumentsScanned: 184,
+          numberOfMetadataDocumentsScanned: 180,
+          numberOfNewDocumentsIndexed: 2,
+          numberOfModifiedDocumentsIndexed: 5,
+          numberOfDocumentsDeleted: 1,
+          numberOfDocumentsFailed: 2,
+        },
+        failureReasons: ['one', 'two', 'three', 'four', 'five', 'six'],
+      } as never,
+    });
+    expect(await ingestion().status('job-1')).toEqual({
+      state: 'complete',
+      counts: {
+        documentsScanned: 184,
+        documentsIndexed: 7,
+        documentsDeleted: 1,
+        documentsFailed: 2,
+        metadataMissing: 4,
+      },
+      reasons: ['one', 'two', 'three', 'four', 'five'],
+    });
+  });
+
+  test('reads a complete job that reports no statistics as one that did nothing', async () => {
+    bedrock.on(GetIngestionJobCommand).resolves({ ingestionJob: { status: 'COMPLETE' } as never });
+    expect(await ingestion().status('job-1')).toEqual({
+      state: 'complete',
+      counts: {
+        documentsScanned: 0,
+        documentsIndexed: 0,
+        documentsDeleted: 0,
+        documentsFailed: 0,
+        metadataMissing: 0,
+      },
+    });
+  });
+
   test('reads a job the service no longer knows as failed, so it is not waited on forever', async () => {
     bedrock
       .on(GetIngestionJobCommand)
@@ -640,6 +686,101 @@ describe('KnowledgeBaseIngestion', () => {
       state: 'failed',
       detail: { status: 'NOT_FOUND' },
     });
+  });
+});
+
+describe('cognitoClaims', () => {
+  const POOL_ID = 'ap-southeast-2_TestPool1';
+  const ISSUER = `https://cognito-idp.ap-southeast-2.amazonaws.com/${POOL_ID}`;
+  const { publicKey, privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const JWKS = {
+    keys: [{ ...publicKey.export({ format: 'jwk' }), kid: 'key-1', alg: 'RS256', use: 'sig' }],
+  };
+  const base64url = (value: object) => Buffer.from(JSON.stringify(value)).toString('base64url');
+  const now = () => Math.floor(Date.now() / 1000);
+  const payload = (claims: Record<string, unknown>) => ({
+    sub: 'reader-sub',
+    aud: 'docs-app',
+    iss: ISSUER,
+    token_use: 'id',
+    iat: now(),
+    auth_time: now(),
+    exp: now() + 3600,
+    email: 'reader@umccr.org',
+    'cognito:groups': ['admin'],
+    ...claims,
+  });
+
+  /** An ID token as the pool issues it, signed with the pool's key, with `claims` changed. */
+  const idToken = (claims: Record<string, unknown> = {}, kid = 'key-1') => {
+    const signed = `${base64url({ alg: 'RS256', kid })}.${base64url(payload(claims))}`;
+    return `${signed}.${createSign('RSA-SHA256').update(signed).sign(privateKey, 'base64url')}`;
+  };
+
+  /** The real verifier, as the authorizer builds it, given the pool's keys by `fetch` instead of over the network. */
+  const verifying = (fetch: () => Promise<ArrayBuffer>) => {
+    const verifier = CognitoJwtVerifier.create(
+      { userPoolId: POOL_ID, tokenUse: 'id', clientId: ['docs-app'] },
+      { jwksCache: new SimpleJwksCache({ fetcher: { fetch } }) }
+    );
+    return cognitoClaims((token) => verifier.verify(token));
+  };
+  const respond = (body: string) => async () => new TextEncoder().encode(body).buffer;
+  const keys = respond(JSON.stringify(JWKS));
+
+  test('passes on the claims of a valid ID token', async () => {
+    expect(await verifying(keys)(idToken())).toEqual({
+      sub: 'reader-sub',
+      aud: 'docs-app',
+      email: 'reader@umccr.org',
+      groups: ['admin'],
+    });
+  });
+
+  // Told apart by class, as the minified bundle must: these are the errors the library really throws.
+  test.each([
+    ['expired', 'a token past its time', { exp: now() - 60 }],
+    ['wrong-client', 'a token issued to another client', { aud: 'other-app' }],
+    ['invalid', 'an access token', { token_use: 'access' }],
+    [
+      'invalid',
+      "a token naming another pool's issuer",
+      { iss: 'https://cognito-idp.ap-southeast-2.amazonaws.com/ap-southeast-2_Other' },
+    ],
+  ])('refuses as %s %s', async (reason, _label, claims) => {
+    await expect(verifying(keys)(idToken(claims))).rejects.toMatchObject({
+      name: 'TokenRefused',
+      reason,
+    });
+  });
+
+  test('refuses a token whose signature does not match, or signed by a key the pool lacks, as invalid', async () => {
+    const [header, , signature] = idToken().split('.');
+    const forged = `${header}.${base64url(payload({ sub: 'someone-else' }))}.${signature}`;
+    await expect(verifying(keys)(forged)).rejects.toMatchObject({ reason: 'invalid' });
+    await expect(verifying(keys)(idToken({}, 'another-pool-key'))).rejects.toMatchObject({
+      reason: 'invalid',
+    });
+  });
+
+  // Every reader is refused then, so these must never pass as a reader's bad token.
+  test("names the pool's keys unavailable when they cannot be fetched or read", async () => {
+    const down = async (): Promise<ArrayBuffer> => {
+      throw new FetchError(`${ISSUER}/.well-known/jwks.json`, 'connect ETIMEDOUT');
+    };
+    await expect(verifying(down)(idToken())).rejects.toMatchObject({
+      reason: 'keys-unavailable',
+      cause: expect.any(FetchError),
+    });
+    await expect(verifying(respond('<html>Bad gateway</html>'))(idToken())).rejects.toMatchObject({
+      reason: 'keys-unavailable',
+    });
+  });
+
+  test('calls anything the library did not throw unexpected', () => {
+    expect(refusalReason(new TypeError('Cannot read properties of undefined'))).toBe('unexpected');
+    // What a token naming an unknown issuer gets, before its signature is checked: anyone can send one.
+    expect(refusalReason(new ParameterValidationError('issuer not configured: x'))).toBe('invalid');
   });
 });
 

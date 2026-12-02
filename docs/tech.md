@@ -35,7 +35,7 @@ orcasonar/
 │       ├── services/             # the logic, behind interfaces, with no AWS imports
 │       ├── aws/                  # the interfaces' AWS implementations; deps.ts wires them from the environment
 │       ├── config/env.ts         # the functions' environment, parsed with zod
-│       ├── lib/                  # the error shape, IDs, paging and Melbourne time
+│       ├── lib/                  # the error shape, IDs, logging, paging and Melbourne time
 │       └── testing/fakes.ts      # in-memory implementations, sample passages and a scripted answer
 ├── bin/deploy.ts                 # the CDK app: one toolchain stack per run, by -c deployMode=stateful|stateless
 ├── infrastructure/
@@ -89,8 +89,11 @@ All six run outside a VPC. `NodejsFunction` bundles each to CommonJS for `node24
   account IDs and ARNs, as a second `error` event.
 - **The caller** comes from `requestContext.authorizer`: `sub`, `clientId`, `email` and `groups` (space-separated).
   Only `server.ts` sets `devCaller`.
-- **Logs** are one JSON line per event through `log()`, with an `outcome`, and never hold the question, the answer or
-  the email: `errorDetail(error, [question, answer])` cuts both out of an error's message.
+- **Logs** are one JSON line per event through `log()` (`lib/log.ts`), with an `outcome`, and never hold the question,
+  the answer, the email or a token: `errorDetail(error, [question, answer])` cuts both out of an error's message.
+- **Refused tokens** are logged as `token-refused` with a `reason`. `aws/cognito.ts` reads the reason from the class of
+  the error `aws-jwt-verify` threw, never its name, which minifying changes. A token naming another pool's issuer is
+  refused with `ParameterValidationError` before its signature is checked, so it counts as `invalid`.
 - **The audit log** is read only by members of `AUDIT_GROUP`, which only the audit function is given. Each read is
   logged as `audit-read` with the viewer's `sub`, never with what it returned.
 - **History** is always the token's own `sub`, never a parameter, and maps audit entries field by field, so nothing
@@ -116,8 +119,16 @@ silently stops its alarm.
 | `settle-error`, `write-error`            | the chat function, after an answer         | `WritesFailedAlarm`                                |
 | `audit-read`                             | the audit function, for each read          |                                                    |
 | `parameter-error`                        | the chat function, when SSM cannot be read |                                                    |
+| `over-budget`                            | the chat function, with `caller`, `limit`  | `TeamAllowanceSpentAlarm`, when `limit` is `team`  |
+| `token-refused`                          | the authorizer, with its `reason`          |                                                    |
 | `started`, `job-running`, `job-complete` | the ingest run function                    |                                                    |
 | `job-failed`                             | the ingest run function                    | `IngestJobsFailedAlarm`                            |
+
+`over-budget` names the `limit` that refused, `caller` or `team`, and the audit log keeps each refusal as a failed
+exchange with `errorCode` `over-budget`. `token-refused` names its `reason`: `expired`, `wrong-client`, `invalid`,
+`keys-unavailable` or `unexpected`. `job-complete` carries the job's counts, `documentsFailed` and `metadataMissing`
+among them. No alarm counts those two outcomes: the runbook's queries find them. Of the alarms, only
+`TeamAllowanceSpentAlarm` notifies anyone ([deploy.md](deploy.md#alerts)).
 
 The query and audit functions' failures reach `ApiServerErrorsAlarm`, which counts the API's 5XX responses.
 
@@ -227,8 +238,8 @@ or `pnpm exec vitest run src/services/budget.test.ts` in `app/`. `make dev` allo
 
 - **The infrastructure tests** in `test/` build both stage stacks for beta and prod and assert on their templates:
   only `/health`, the API docs and CORS preflight are open, every Lambda integration is behind the authorizer, the
-  chat role can call only the Australian profiles, the WAF body rules only count, and every alarm tells the alerts
-  topic. `test/deployment-pipeline.test.ts` checks that nothing in the pipeline construct is named for OrcaBus.
+  chat role can call only the Australian profiles, the WAF body rules only count, and only the team's spent allowance
+  tells the alerts channel. `test/deployment-pipeline.test.ts` checks that nothing in the pipeline construct is named for OrcaBus.
 - **cdk-nag** v3 runs as a validation plugin, so an unacknowledged finding fails synth. The accepted AwsSolutions
   rules are in `ACCEPTED_RULES` in `test/stage.test.ts`, each with its reason; `test/cdk-nag-helpers.ts` explains v3's
   acknowledgements.
@@ -290,7 +301,6 @@ Each of these has a reason. Check it before changing one.
 
 | What                                                                                                                   | Why                                                                                                                                                                                 |
 | ---------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| The alerts topic's construct ID is `BudgetTopic`.                                                                      | Kept from when it carried only the budget's notices, so that neither the topic nor the budget and action that name it are replaced.                                                 |
 | The two default gateway responses keep the construct IDs they had before they had bodies.                              | CloudFormation updates them in place; replacing one would reset it to API Gateway's default.                                                                                        |
 | The `docs` data source has no `metadataFilesPrefix`.                                                                   | With one, the connector looks for `<prefix><document key>.metadata.json`: `docs/` sent it to `docs/docs/…`, so citations lost their titles and links, and no `site` filter matched. |
 | The data source names `bucketOwnerAccountId`, for a bucket in its own account.                                         | The connector refuses a null value, although its documentation says it is needed only for a bucket in another account.                                                              |

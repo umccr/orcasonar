@@ -25,7 +25,7 @@ orcasonar/
 │       ├── services/             # the logic, behind interfaces, with no AWS imports
 │       ├── aws/                  # AWS implementations of the interfaces; deps.ts wires them from the environment
 │       ├── config/env.ts         # the functions' environment, parsed with zod
-│       ├── lib/                  # error shape (errors.ts), IDs (ids.ts), Melbourne time (time.ts)
+│       ├── lib/                  # error shape (errors.ts), log lines (log.ts), IDs (ids.ts), Melbourne time (time.ts)
 │       └── testing/fakes.ts      # in-memory implementations, sample passages, a scripted answer
 ├── bin/deploy.ts                 # CDK app: one toolchain stack per run, chosen by -c deployMode=stateful|stateless
 ├── infrastructure/

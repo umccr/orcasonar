@@ -38,6 +38,26 @@ export interface SpendKeys {
 /** The limit that refused an answer. */
 export type OverBudget = 'caller' | 'team';
 
+/**
+ * `429 over-budget`, naming the limit that refused, so the refusal can be logged with it: a caller's cap refuses one
+ * reader, the team's allowance every reader until midnight.
+ */
+export class OverBudgetError extends ApiError {
+  constructor(
+    readonly limit: OverBudget,
+    retryAfter: number
+  ) {
+    super(
+      429,
+      'over-budget',
+      limit === 'caller'
+        ? "You have used today's allowance for answers. It resets at midnight; Search still works."
+        : "Today's allowance for answers is used up for everyone. It resets at midnight; Search still works.",
+      retryAfter
+    );
+  }
+}
+
 export interface SpendStore {
   spent(keys: SpendKeys): Promise<Spend>;
   /** Adds `usd`, which may be negative, to the month's, the day's and the caller's spend: all three, or none. */
@@ -101,7 +121,7 @@ export class Budget {
 
   /**
    * Holds the most an answer can cost against today's allowance, the caller's and the team's, before any of it is
-   * spent. Throws `429 over-budget` when either is used up.
+   * spent. Throws `OverBudgetError`, a `429 over-budget`, when either is used up.
    */
   async reserve(callerId: string): Promise<Hold> {
     const now = this.clock();
@@ -116,14 +136,7 @@ export class Budget {
         })
       : result.reason;
     if (refused) {
-      throw new ApiError(
-        429,
-        'over-budget',
-        refused === 'caller'
-          ? "You have used today's allowance for answers. It resets at midnight; Search still works."
-          : "Today's allowance for answers is used up for everyone. It resets at midnight; Search still works.",
-        result.retryAfter
-      );
+      throw new OverBudgetError(refused, result.retryAfter);
     }
     return { keys, usd: ANSWER_HOLD_USD };
   }

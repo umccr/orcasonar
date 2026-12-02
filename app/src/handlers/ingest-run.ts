@@ -1,7 +1,8 @@
 import { BedrockAgentClient } from '@aws-sdk/client-bedrock-agent';
 import { KnowledgeBaseIngestion } from '../aws/bedrock';
-import { documentClient, log } from '../aws/deps';
+import { documentClient } from '../aws/deps';
 import { DynamoIngestState } from '../aws/dynamodb';
+import { log } from '../lib/log';
 import { runIngestion } from '../services/ingestion';
 
 const state = new DynamoIngestState(documentClient(), process.env.TABLE_NAME ?? '');

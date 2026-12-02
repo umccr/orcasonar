@@ -111,7 +111,8 @@ first appears after the first page waits for the next first page.
 For administrators: who asked what, how it was answered and what it cost, for the last 30 days. Who may read it is
 `AUDIT_GROUP` in `infrastructure/stage/config.ts`: in prod, members of the `admin` group in the `data-portal-prod`
 pool, and anyone else gets `403 forbidden`; in beta, for now, `*`, any token the API accepts. It holds answered,
-not-covered and failed exchanges, but not requests refused before an answer started, for the budget or as invalid.
+not-covered and failed exchanges. Questions refused for the budget are failed exchanges with `errorCode`
+`over-budget`; requests refused as invalid are not kept.
 
 | Endpoint                                    | Query                                                                                                                | Response                                                                                                                                                                                                          |
 | ------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
