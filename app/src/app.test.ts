@@ -453,6 +453,25 @@ describe('POST /chat, refused', () => {
     expect(response.status).toBe(429);
     expect(Number(response.headers.get('retry-after'))).toBeGreaterThan(0);
     expect(await response.json()).toMatchObject({ error: { code: 'over-budget' } });
+    expect(deps.logs).toEqual([
+      {
+        outcome: 'over-budget',
+        exchangeId: expect.any(String),
+        caller: 'reader-1',
+        limit: 'caller',
+      },
+    ]);
+  });
+
+  // Every reader is refused until midnight then, which raises an alarm.
+  test("logs a refusal for the team's allowance with that limit", async () => {
+    const { app, deps } = setup({ limits: { monthlyUsd: 1, callerDailyUsd: 0.4 } });
+    await deps.spend.add(spendKeys('reader-0', deps.clock()), 1);
+    const response = await app.request(post('/chat', { query: 'Hello?' }), undefined, READER);
+    expect(response.status).toBe(429);
+    expect(deps.logs).toEqual([
+      { outcome: 'over-budget', exchangeId: expect.any(String), caller: 'reader-1', limit: 'team' },
+    ]);
   });
 
   test.each([
@@ -675,6 +694,50 @@ describe('audit log, written', () => {
       expect.objectContaining({ outcome: 'failed', question: 'And publish it?' }),
     ]);
     expect(deps.auditStore.entries[0]).not.toHaveProperty('answer');
+  });
+
+  // Who was refused and what they asked, like a failed answer; the logs carry the limit, under the same exchange ID.
+  test('keeps a refusal in the audit log as a failed exchange, under the exchange ID it logs', async () => {
+    const { app, deps } = setup();
+    await deps.spend.add(spendKeys('reader-1', deps.clock()), 0.5);
+    const response = await app.request(
+      post('/chat', { query: 'How do I add a site?', sites: ['platform'] }),
+      undefined,
+      ASKER
+    );
+    expect(response.status).toBe(429);
+    expect(deps.auditStore.entries).toEqual([
+      expect.objectContaining({
+        exchangeId: deps.logs[0]!['exchangeId'],
+        conversationId: expect.stringMatching(/^c_/),
+        callerId: 'reader-1',
+        email: 'reader@umccr.org',
+        clientId: 'docs-app',
+        question: 'How do I add a site?',
+        sites: ['platform'],
+        outcome: 'failed',
+        errorCode: 'over-budget',
+      }),
+    ]);
+    expect(deps.auditStore.entries[0]).not.toHaveProperty('answer');
+    expect(JSON.stringify(deps.logs)).not.toContain('umccr.org');
+  });
+
+  test('refuses all the same when the refusal cannot be audited, and logs that', async () => {
+    const { app, deps } = setup();
+    await deps.spend.add(spendKeys('reader-1', deps.clock()), 0.5);
+    deps.auditStore.put = async (entry) => {
+      throw new Error(`Cannot write "${entry.question}"`);
+    };
+    const response = await app.request(post('/chat', { query: 'Hello?' }), undefined, READER);
+    expect(response.status).toBe(429);
+    expect(deps.logs).toContainEqual(
+      expect.objectContaining({
+        outcome: 'write-error',
+        write: 'audit',
+        detail: 'Cannot write "[removed]"',
+      })
+    );
   });
 
   test('answers as it would when the audit entry cannot be saved, and logs that', async () => {

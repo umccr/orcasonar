@@ -13,7 +13,7 @@ What runs in each stage, component by component, and how a question, ingestion, 
 | Query Lambda           | stateless | `/search`, `/documents/{id}`, `/feedback`, and the reader's own history (`/chat/history…`), which it reads through the audit log's index by caller.                                                                                                        |
 | Audit Lambda           | stateless | `/audit/*`, for members of the audit group (`admin` in the data-portal pool) only. Reads only the table, and logs every read with who made it.                                                                                                             |
 | Ingestion Lambdas      | stateless | One marks the index stale when an object under `docs/` changes; the other runs every 15 minutes and starts a job when one is needed ([ingestion](#ingestion)).                                                                                             |
-| Alarms and alerts      | stateless | Alarms on failed answers, writes the chat Lambda logs rather than throws, 5XX responses, Lambda crashes and timeouts, and ingestion. Each tells one alerts topic as it fires and as it clears, as the budget's notices do.                                 |
+| Alarms and alerts      | stateless | Alarms on failed answers and writes, the team's spent allowance, 5XX responses, crashes and timeouts, and ingestion. Only the spent allowance notifies anyone: on the account's alerts Slack channel, as it fires and as it clears.                        |
 | Budget backstop        | stateless | An AWS Budgets monthly budget on Bedrock that notifies at 80% and, at 100%, attaches a policy denying Bedrock to the chat role.                                                                                                                            |
 | Sonar KMS key          | stateful  | Encrypts the buckets, the table, the guardrail and the knowledge base's index. Rotated yearly.                                                                                                                                                             |
 | Ingest bucket          | stateful  | The knowledge base's only input. Only the docs platform's `docs-publisher` role writes, and only under `docs/`. Versioned, with replaced versions kept 30 days.                                                                                            |
@@ -30,7 +30,8 @@ stateful resources through SSM parameters under `/orcasonar/`.
 1. The chat panel posts the question to `/api/v1/chat` with the reader's ID token; WAF and the authorizer let it
    through.
 2. The chat Lambda holds $0.10 against the reader's cap and the team's allowance in one conditional write. Over
-   either, it answers `429 over-budget`, with `Retry-After` until midnight in Melbourne.
+   either, it answers `429 over-budget`, with `Retry-After` until midnight in Melbourne, and keeps the refusal in the
+   audit log as a failed exchange.
 3. It sends `meta` (`exchangeId`, `conversationId`), loads the conversation's last six turns, and retrieves the top
    eight passages, filtered on `site` when the question is limited to sites. A follow-up such as "and in prod?" names
    little to search for, so it is searched for with the question before it.
@@ -51,7 +52,8 @@ change marks the index stale, with the change's event ID as its revision. Every 
 is stale and no job is running, one ingestion job starts, and the revision it covers is kept with it. The mark is
 cleared only when that job completes and no newer change has marked the index since; otherwise the next run starts
 another job. A job that fails or is stopped leaves the mark, so the next run tries again, and raises
-`IngestJobsFailedAlarm`.
+`IngestJobsFailedAlarm`. A job that completes clears the mark even if some pages failed or were read without their
+metadata, since the same pages would fail again; its `job-complete` log line counts both.
 
 Each page's metadata file sits beside it, as `<page>.md.metadata.json`, which is where the S3 connector looks when
 the data source names no metadata prefix. The docs toolkit's `export-kb` writes this one for

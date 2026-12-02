@@ -582,25 +582,42 @@ describe('stateless stack', () => {
     });
   });
 
-  test('tells the alerts topic when any alarm fires and when it clears', () => {
+  // A cost leaving its bounds is the only alert; the other alarms are state to look at in CloudWatch.
+  test("tells the alerts channel only when the team's allowance is spent, as it fires and as it clears", () => {
+    const alarms = template.findResources('AWS::CloudWatch::Alarm') as Record<
+      string,
+      { Properties: { AlarmActions?: unknown[]; OKActions?: unknown[] } }
+    >;
+    expect(Object.keys(alarms).length).toBeGreaterThan(1);
+    const notifying = Object.entries(alarms).filter(
+      ([, { Properties: alarm }]) => alarm.AlarmActions ?? alarm.OKActions
+    );
+    expect(notifying.map(([id]) => id)).toEqual([
+      expect.stringMatching(/^TeamAllowanceSpentAlarm/),
+    ]);
+    const [[, { Properties: alarm }]] = notifying as [[string, (typeof alarms)[string]]];
+    // The account's hand-made topic, which AWS Chatbot posts to Slack; the stack never sets its policy.
+    expect(JSON.stringify(alarm.AlarmActions)).toMatch(
+      /:sns:ap-southeast-2:\d{12}:AwsChatBotTopic-alerts"/
+    );
+    expect(alarm.OKActions).toEqual(alarm.AlarmActions);
+  });
+
+  test("keeps the budget's notices on their own topic, which only AWS Budgets may publish to", () => {
     const [topic] = Object.keys(template.findResources('AWS::SNS::Topic'));
     // Kept from when the topic carried only the budget's notices, so that it is never replaced.
     expect(topic).toMatch(/^BudgetTopic/);
-    const alarms = Object.values(template.findResources('AWS::CloudWatch::Alarm')) as {
-      Properties: { AlarmActions?: unknown; OKActions?: unknown };
-    }[];
-    expect(alarms.length).toBeGreaterThan(0);
-    for (const { Properties: alarm } of alarms) {
-      expect(alarm.AlarmActions).toEqual([{ Ref: topic }]);
-      expect(alarm.OKActions).toEqual([{ Ref: topic }]);
-    }
-    // The topic's own policy replaces SNS's default, so it names every service that publishes.
     const policy = JSON.stringify(template.findResources('AWS::SNS::TopicPolicy'));
-    expect(policy).toContain('cloudwatch.amazonaws.com');
     expect(policy).toContain('budgets.amazonaws.com');
+    expect(policy).not.toContain('cloudwatch.amazonaws.com');
+    template.hasResourceProperties('AWS::Budgets::Budget', {
+      NotificationsWithSubscribers: [
+        Match.objectLike({ Subscribers: [{ SubscriptionType: 'SNS', Address: { Ref: topic } }] }),
+      ],
+    });
   });
 
-  test('emails the alerts to the addresses configured for the stage', () => {
+  test("emails the budget's notices to the addresses configured for the stage", () => {
     const stack = new OrcaSonarStatelessStack(new App(), 'AlertedStateless', {
       env: ENVIRONMENTS.PROD,
       ...getOrcaSonarStatelessStackProps('PROD'),
@@ -640,6 +657,27 @@ describe('stateless stack', () => {
     template.hasResourceProperties('AWS::CloudWatch::Alarm', {
       Namespace: 'AWS/ApiGateway',
       MetricName: '5XXError',
+    });
+  });
+
+  test("alarms when the team's allowance is spent for the day, not when one reader's is", () => {
+    template.hasResourceProperties('AWS::Logs::MetricFilter', {
+      LogGroupName: { Ref: Match.stringLikeRegexp('^ChatFunctionLogGroup') },
+      FilterPattern: '{ ($.outcome = "over-budget") && ($.limit = "team") }',
+      MetricTransformations: [
+        Match.objectLike({
+          MetricNamespace: 'OrcaSonar',
+          MetricName: 'TeamAllowanceSpent',
+          MetricValue: '1',
+        }),
+      ],
+    });
+    template.hasResourceProperties('AWS::CloudWatch::Alarm', {
+      Namespace: 'OrcaSonar',
+      MetricName: 'TeamAllowanceSpent',
+      Statistic: 'Sum',
+      Threshold: 1,
+      Period: 3600,
     });
   });
 

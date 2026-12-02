@@ -53,9 +53,9 @@ const CALLER_DAILY_USD = 0.4;
 const ACCESS_LOGS: Record<OrcaSonarStage, boolean> = { BETA: true, PROD: true };
 
 /**
- * Who hears the alarms and the budget's notices by email: a team address rather than a person's, since this file is
- * in the repository. Each address confirms its subscription once. For Slack instead, add the stage's alerts topic
- * (the stateless stack's `AlertsTopicArn` output) to the account's AWS Chatbot channel; see docs/deploy.md.
+ * Who hears the AWS Budgets backstop's notices by email (the stateless stack's `BudgetTopicArn` output): a team address
+ * rather than a person's, since this file is in the repository. Each address confirms its subscription once. For Slack
+ * instead, add that topic to the account's AWS Chatbot channel; see docs/deploy.md.
  */
 const ALERT_EMAILS: Record<OrcaSonarStage, string[]> = { BETA: [], PROD: [] };
 

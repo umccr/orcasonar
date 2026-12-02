@@ -33,6 +33,13 @@ export const SSM_PARAMETERS = {
   guardrailVersion: '/orcasonar/guardrail-version',
 } as const;
 
+/**
+ * The account's SNS topic that AWS Chatbot posts to the alerts Slack channel: `alerts-dev` in dev, `alerts-prod` in
+ * prod. It was made by hand and is shared with OrcaBus, so the stack only names it as an alarm action and never sets
+ * its policy: the default one lets the account's alarms publish.
+ */
+export const ALERTS_CHANNEL_TOPIC_NAME = 'AwsChatBotTopic-alerts';
+
 /** The docs platform's public Cognito client, written by `umccr/infrastructure` `cognito_aai/app_docs.tf`. */
 export const DOCS_APP_CLIENT_ID_PARAMETER = '/cognito/docs-app/app-client-id';
 

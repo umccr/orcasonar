@@ -31,8 +31,12 @@ The app is ES modules, bundled by esbuild into six Lambdas, and tested with Vite
   ARNs) to the client.
 - **The caller** comes from `requestContext.authorizer`: `sub`, `clientId`, `email`, `groups` (space-separated). Only
   `server.ts` sets `devCaller`.
-- **Logs** are one JSON line per event through `log()`, with an `outcome`. Never log the question, the answer or the
-  email; use `errorDetail(error, [question, answer])` to cut them out of an error message before logging it.
+- **Logs** are one JSON line per event through `log()` (`lib/log.ts`), with an `outcome`. Never log the question, the
+  answer, the email or a token; use `errorDetail(error, [question, answer])` to cut them out of an error message before
+  logging it.
+- **Refused tokens** are logged as `token-refused` with a `reason`, read in `aws/cognito.ts` from the class of what
+  `aws-jwt-verify` threw (`instanceof`, never `name`: the bundle is minified). The authorizer imports `lib/log.ts`, not
+  `aws/deps.ts`, so it bundles no SDK clients.
 - **The audit log** is read only by members of `AUDIT_GROUP`, which only the audit function is given. Each read is
   logged as `audit-read` with the viewer's `sub`, never what it returned.
 - **History** (`/chat/history…`) is always the token's own `sub`, never a parameter. It maps audit entries field by
@@ -65,8 +69,15 @@ steering.
 | `settle-error`, `write-error`            | chat, after an answer                    | `WritesFailedAlarm`                               |
 | `audit-read`                             | audit, for each read                     |                                                   |
 | `parameter-error`                        | chat, when SSM cannot be read            |                                                   |
-| `started`, `job-running`, `job-complete` | ingest run                               |                                                   |
+| `over-budget`                            | chat, with `caller` and `limit`          | `TeamAllowanceSpentAlarm` when `limit` is `team`  |
+| `token-refused`                          | authorizer, with its `reason`            |                                                   |
+| `started`, `job-running`, `job-complete` | ingest run, `job-complete` with counts   |                                                   |
 | `job-failed`                             | ingest run                               | `IngestJobsFailedAlarm`                           |
+
+`over-budget` names the `limit` that refused, `caller` or `team`; the refusal also goes in the audit log as `failed`
+with `errorCode` `over-budget`. `token-refused` names its `reason`: `expired`, `wrong-client`, `invalid`,
+`keys-unavailable` or `unexpected`. `job-complete` carries `documentsFailed` and `metadataMissing`. No alarm counts
+those two; only `TeamAllowanceSpentAlarm` notifies anyone, on the account's alerts channel.
 
 ## The Sonar table
 

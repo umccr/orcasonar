@@ -218,11 +218,29 @@ export class KnowledgeBaseIngestion implements Ingestion {
       throw error;
     }
     switch (job?.status) {
-      case 'COMPLETE':
+      case 'COMPLETE': {
+        const statistics = job.statistics ?? {};
+        const scanned = statistics.numberOfDocumentsScanned ?? 0;
+        const reasons = job.failureReasons ?? [];
         return {
           state: 'complete',
-          detail: { documentsFailed: job.statistics?.numberOfDocumentsFailed ?? 0 },
+          counts: {
+            documentsScanned: scanned,
+            documentsIndexed:
+              (statistics.numberOfNewDocumentsIndexed ?? 0) +
+              (statistics.numberOfModifiedDocumentsIndexed ?? 0),
+            documentsDeleted: statistics.numberOfDocumentsDeleted ?? 0,
+            documentsFailed: statistics.numberOfDocumentsFailed ?? 0,
+            // One metadata file sits beside each page, so the two counts match (dev, every job to 2026-11-19). With
+            // the data source's old `metadataFilesPrefix`, the connector found none.
+            metadataMissing: Math.max(
+              0,
+              scanned - (statistics.numberOfMetadataDocumentsScanned ?? 0)
+            ),
+          },
+          ...(reasons.length > 0 ? { reasons: reasons.slice(0, 5) } : {}),
         };
+      }
       case 'FAILED':
       case 'STOPPED':
         return {

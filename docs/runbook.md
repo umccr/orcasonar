@@ -5,8 +5,10 @@ deploy to beta, then to prod after approval.
 
 ## An alarm fired
 
-Every alarm tells the alerts topic when it fires and when it clears. In the stage account, its name starts with
-`UMCCR-OrcaSonarStatelessStack-` and the alarm's name below.
+Only `TeamAllowanceSpentAlarm` tells anyone: AWS Chatbot posts it to the account's alerts Slack channel (SNS topic
+`AwsChatBotTopic-alerts`, `alerts-dev` or `alerts-prod`) as it fires and as it clears. The others notify no one: their
+state is in the CloudWatch console, and the logs below, and the audit log for answers, say what failed. In the stage
+account, an alarm's name starts with `UMCCR-OrcaSonarStatelessStack-` and the alarm's name below.
 
 | Alarm                                                                 | What it means                                                                                                                                                          | Where to look                                                                                                                                                                                                               |
 | --------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -14,13 +16,36 @@ Every alarm tells the alerts topic when it fires and when it clears. In the stag
 | `WritesFailedAlarm`                                                   | A reader got an answer, but its cost could not be settled (`settle-error`), or its turn, record or audit entry could not be saved (`write-error`; `write` says which). | The chat function's logs. An unsettled answer keeps its whole hold; a lost turn leaves the next follow-up without it; a lost record leaves the exchange out of evaluation, and a lost audit entry out of the audit log.     |
 | `ApiServerErrorsAlarm`                                                | Three 5XX responses within 15 minutes: searches, documents, feedback, history or audit reads that failed, or answers that failed before they started streaming.        | The query and audit functions' log lines with `outcome` `error`, and the chat function's for answers.                                                                                                                       |
 | `ChatErrorsAlarm`, `QueryErrorsAlarm`, `AuditErrorsAlarm`             | A function crashed or timed out; its own errors are answered, so they never count here.                                                                                | The function's logs, and its `Duration` against its timeout.                                                                                                                                                                |
+| `TeamAllowanceSpentAlarm`                                             | The team's allowance for today is spent: every reader is refused answers until midnight in Melbourne; Search still works.                                              | [The budget ran out](#the-budget-ran-out). The chat function's log lines with `outcome` `over-budget` and `limit` `team`; the audit log keeps each refusal as `failed` with `errorCode` `over-budget`.                      |
 | `IngestMarkErrorsAlarm`, `IngestErrorsAlarm`, `IngestJobsFailedAlarm` | Changed documents may not reach the index.                                                                                                                             | [The index is stale](#the-index-is-stale).                                                                                                                                                                                  |
 
 The failures, newest first, in CloudWatch Logs Insights on the function's log group:
 
 ```text
-fields @timestamp, outcome, code, error, detail, write, exchangeId
-| filter outcome in ["stream-error", "answer-error", "error", "settle-error", "write-error"]
+fields @timestamp, outcome, code, error, detail, write, exchangeId, limit
+| filter outcome in ["stream-error", "answer-error", "error", "settle-error", "write-error", "over-budget"]
+| sort @timestamp desc
+```
+
+On the authorizer's log group, the tokens it refused, by reason. `expired` and `invalid` are readers' own tokens.
+`keys-unavailable` and `unexpected` refuse every reader: `detail` says what failed, and for `keys-unavailable` check
+that `USER_POOL_ID` names the pool and that the pool's `/.well-known/jwks.json` answers. Many `wrong-client` mean a
+calling app whose client ID is missing: `detail` names the token's client ID and the allowed ones, and the app is added
+as [tech.md](tech.md#change-these-together) says for a calling app.
+
+```text
+fields @timestamp, reason, error, detail
+| filter outcome = "token-refused"
+| stats count() as refused by reason, bin(15m)
+```
+
+On the `IngestRunFunction` log group, the jobs that completed without some pages, or read pages without their
+metadata ([sources have no titles](#sources-have-no-titles-or-this-site-only-finds-nothing)); `@message` holds the first
+`reasons`:
+
+```text
+fields @timestamp, jobId, documentsScanned, documentsFailed, metadataMissing, @message
+| filter outcome = "job-complete" and (documentsFailed > 0 or metadataMissing > 0)
 | sort @timestamp desc
 ```
 
@@ -44,7 +69,9 @@ aws dynamodb transact-write-items --transact-items \
 
 ## The budget ran out
 
-Readers see "Today's allowance for answers is used up". Search keeps working.
+Readers see "Today's allowance for answers is used up". Search keeps working. Each refusal is in the audit log as
+`failed` with `errorCode` `over-budget`. When it is the team's allowance, `TeamAllowanceSpentAlarm` posts to the
+alerts Slack channel, and clears an hour after the last refusal.
 
 - **Today's team allowance**: it renews at midnight in Melbourne. Nothing to do unless the month's budget should
   change: `MONTHLY_BUDGET_USD` in `infrastructure/stage/config.ts`.
@@ -72,9 +99,10 @@ account, which the stacks cannot accept, so do that first: otherwise every answe
 
 - Check the ingestion jobs: `aws bedrock-agent list-ingestion-jobs --knowledge-base-id <id> --data-source-id <id>`.
   The IDs are in SSM under `/orcasonar/`.
-- Check the `IngestRunFunction` logs: `started`, `job-running`, `job-complete`, `job-failed` with the job's failure
-  reasons, or errors. The index stays marked stale until a job completes, so the next run starts another job; a
-  failure that repeats, such as missing permissions, needs fixing at its cause.
+- Check the `IngestRunFunction` logs: `started`, `job-running`, `job-complete` with the job's counts (and `reasons`
+  when pages failed), `job-failed` with the job's failure reasons, or errors. The index stays marked stale until a job
+  completes, so the next run starts another job; a failure that repeats, such as missing permissions, needs fixing at
+  its cause.
 - To force a job: `aws bedrock-agent start-ingestion-job --knowledge-base-id <id> --data-source-id <id>`. The
   scheduler waits for it, then starts one of its own if the index is still marked stale.
 
@@ -85,7 +113,8 @@ Both mean the index has no metadata. Each passage's `site`, `title`, `url` and `
 question gets "I couldn't find this in UMCCR's documentation".
 
 - Check the last ingestion job: its `numberOfMetadataDocumentsScanned` should equal `numberOfDocumentsScanned`, one
-  metadata file per page. 0 means the connector read none.
+  metadata file per page. 0 means the connector read none. The run function logs the difference as `metadataMissing`
+  on `job-complete`; the query in [an alarm fired](#an-alarm-fired) finds the jobs where it is above 0.
 - Check a passage. Its `metadata` should hold `site`, `title`, `url` and `doc_id` beside the service's own `_` fields,
   such as `_source_uri`:
 
