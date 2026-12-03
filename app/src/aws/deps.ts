@@ -51,6 +51,7 @@ export const awsDeps = (env: Env): AppDeps => {
     minScore: env.MIN_SCORE,
     budget: new Budget(new DynamoSpendStore(dynamodb, env.TABLE_NAME), {
       monthlyUsd: env.MONTHLY_BUDGET_USD,
+      monthlyWarningShare: env.MONTHLY_WARNING_SHARE,
       callerDailyUsd: env.CALLER_DAILY_USD,
     }),
     conversations: new DynamoConversationStore(dynamodb, env.TABLE_NAME),

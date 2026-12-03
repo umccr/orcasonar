@@ -120,27 +120,26 @@ sequenceDiagram
     Gateway->>Authz: verify the token (cached 5 minutes)
     Authz-->>Gateway: allow, with sub and client ID
     Gateway->>Chat: invoke, with response streaming
-    Chat->>Table: hold the most an answer can cost, within the team's allowance and the caller's cap
-    alt over either
-        Chat-->>Panel: 429 over-budget, Retry-After until midnight in Melbourne
-    else within both
-        Chat-->>Panel: event: meta {exchangeId, conversationId}
-        Chat->>Table: the conversation's last 6 turns
-        Chat->>KB: Retrieve: the question (a follow-up with the one before), top 8, the sites asked about
-        KB-->>Chat: passages with doc_id, url, title, score
-        alt no passages
-            Chat-->>Panel: the documentation doesn't cover it, with no model call
-        else passages
-            Chat->>Claude: ConverseStream: passages, question, guardrail, 1,000-token cap
-            loop as Claude writes
-                Claude-->>Chat: text
-                Chat-->>Panel: event: delta {text}
-            end
-            Chat-->>Panel: event: citations, then event: done {usage, costUsd}
-        end
-        Chat->>Table: settle the hold at the cost, and save the turn
-        Chat->>Records: one JSON record for the exchange
+    Chat->>Table: hold the most an answer can cost against the caller's spend today and the month's
+    opt the first answer over the caller's daily cap, or over 95% of the month's budget
+        Chat->>Chat: log over-limit, which an alarm posts to the alerts Slack channel
     end
+    Chat-->>Panel: event: meta {exchangeId, conversationId}
+    Chat->>Table: the conversation's last 6 turns
+    Chat->>KB: Retrieve: the question (a follow-up with the one before), top 8, the sites asked about
+    KB-->>Chat: passages with doc_id, url, title, score
+    alt no passages
+        Chat-->>Panel: the documentation doesn't cover it, with no model call
+    else passages
+        Chat->>Claude: ConverseStream: passages, question, guardrail, 1,000-token cap
+        loop as Claude writes
+            Claude-->>Chat: text
+            Chat-->>Panel: event: delta {text}
+        end
+        Chat-->>Panel: event: citations, then event: done {usage, costUsd}
+    end
+    Chat->>Table: settle the hold at the cost, and save the turn
+    Chat->>Records: one JSON record for the exchange
 ```
 
 ## Ingestion
@@ -213,22 +212,22 @@ a day.
 
 ```mermaid
 flowchart TD
-    question["A question reaches the chat Lambda"] --> team{"Team spend today under the allowance?<br/>money left this month ÷ days left"}
-    team -- no --> over["429 over-budget until midnight in Melbourne;<br/>Search keeps working"]
-    team -- yes --> caller{"This caller's spend<br/>today under $0.40?"}
-    caller -- no --> over
-    caller -- yes --> hold["Hold $0.10, the most an answer can cost,<br/>against both, in one conditional write"]
+    question["A question reaches the chat Lambda"] --> limits{"This caller's spend today under $1,<br/>and the month's under 95% of the budget?"}
+    limits -- "no, for the first answer over each:<br/>once a day for a caller, once a month" --> warn["Log over-limit; an alarm posts it<br/>to the alerts Slack channel"]
+    limits -- yes --> hold["Hold $0.10, the most an answer can cost,<br/>against the caller's and the month's spend"]
+    warn --> hold
     hold --> answer["Answer, within the per-request limits"]
     answer --> price["Price the tokens, retrieval and guardrail;<br/>the cost replaces the hold"]
     backstop["AWS Budgets: Bedrock spend<br/>past the month's budget"] -. "attaches a policy denying<br/>Bedrock to the chat role" .-> answer
 ```
 
-Dollars, not questions, because answers vary in cost and Bedrock reports each one's tokens. Each day's allowance is
-what is left of the month over the days left, so unused budget carries forward. A caller's cap of $0.40, about 20
-answers, means it takes four readers at their cap to use up a day. The per-request limits keep any answer under about
-8 cents, so the $0.10 hold covers it, and holding first stops answers asked at once from all passing a check that each
-would pass alone. AWS Budgets is only a backstop, since its data updates a few times a day. Search, at a tenth of a
-cent, keeps working when the allowance is spent; Haiku 4.5 would stretch the budget by about 70%.
+Dollars, not questions, because answers vary in cost and Bedrock reports each one's tokens. Use is not spread evenly
+over days or readers, so the limits warn and never refuse. A caller's cap of $1, about 50 answers, tells the team on
+Slack when one reader uses far more than usual, once a day for each; the month's spend reaching 95% of its budget tells
+it once a month, while $2.50 is left. The per-request limits keep any answer under about 8 cents, so the $0.10 hold
+covers it, and holding first counts answers in flight. The only hard stop is the AWS Budgets backstop, which stops
+answers for everyone once the month's budget is spent, possibly hours late, since its data updates a few times a day.
+Search, at a tenth of a cent, keeps working then; Haiku 4.5 would stretch the budget by about 70%.
 [architecture.md](architecture.md#budget) has the mechanism.
 
 ## Questions and answers: 30 days, for evaluation

@@ -12,6 +12,7 @@ import {
   PutCommand,
   QueryCommand,
   TransactWriteCommand,
+  UpdateCommand,
 } from '@aws-sdk/lib-dynamodb';
 import { mockClient } from 'aws-sdk-client-mock';
 import { CognitoJwtVerifier } from 'aws-jwt-verify';
@@ -306,24 +307,21 @@ describe('DynamoSpendStore', () => {
 
   const store = () =>
     new DynamoSpendStore(DynamoDBDocumentClient.from(new DynamoDBClient({})), 'table');
-  const keys = { month: '2026-10', day: '2026-10-12', caller: 'reader-1#2026-10-12' };
+  const keys = { month: '2026-10', caller: 'reader-1#2026-10-12' };
 
   test('reads each counter with a consistent read', async () => {
     dynamodb.on(GetCommand, { Key: { pk: 'spend', sk: 'month#2026-10' } }).resolves({
       Item: { usd: 12.5 },
     });
-    dynamodb.on(GetCommand, { Key: { pk: 'spend', sk: 'day#2026-10-12' } }).resolves({
-      Item: { usd: 1.25 },
-    });
     dynamodb
       .on(GetCommand, { Key: { pk: 'spend', sk: 'caller#reader-1#2026-10-12' } })
       .resolves({});
-    expect(await store().spent(keys)).toEqual({ month: 12.5, day: 1.25, caller: 0 });
+    expect(await store().spent(keys)).toEqual({ month: 12.5, caller: 0 });
     const calls = dynamodb.commandCalls(GetCommand);
     expect(calls.every((call) => call.args[0].input.ConsistentRead)).toBe(true);
   });
 
-  test('refuses, rather than reading no spend, when a counter cannot be read', async () => {
+  test('throws, rather than reading no spend, when a counter cannot be read', async () => {
     dynamodb.on(GetCommand).resolves({ Item: { usd: 1 } });
     dynamodb
       .on(GetCommand, { Key: { pk: 'spend', sk: 'month#2026-10' } })
@@ -333,13 +331,12 @@ describe('DynamoSpendStore', () => {
     await expect(store().spent(keys)).rejects.toThrow('Throughput exceeds the limit');
   });
 
-  test('adds to the three counters in one transaction', async () => {
+  test('adds to both counters in one transaction', async () => {
     dynamodb.on(TransactWriteCommand).resolves({});
     await store().add(keys, -0.05);
     const items = dynamodb.commandCalls(TransactWriteCommand)[0]!.args[0].input.TransactItems!;
     expect(items.map((item) => item.Update?.Key)).toEqual([
       { pk: 'spend', sk: 'caller#reader-1#2026-10-12' },
-      { pk: 'spend', sk: 'day#2026-10-12' },
       { pk: 'spend', sk: 'month#2026-10' },
     ]);
     expect(items.every((item) => item.Update?.ExpressionAttributeValues?.[':usd'] === -0.05)).toBe(
@@ -348,40 +345,42 @@ describe('DynamoSpendStore', () => {
     expect(items.some((item) => item.Update?.ConditionExpression)).toBe(false);
   });
 
-  test("holds only while the caller's and the day's spend are under their limits", async () => {
-    dynamodb.on(TransactWriteCommand).resolves({});
-    expect(await store().hold(keys, 0.1, { caller: 0.4, day: 2.5 })).toBeNull();
-    const [caller, day, month] =
-      dynamodb.commandCalls(TransactWriteCommand)[0]!.args[0].input.TransactItems!;
-    expect(caller!.Update).toMatchObject({
-      ConditionExpression: 'attribute_not_exists(#usd) OR #usd < :under',
-      ExpressionAttributeValues: { ':usd': 0.1, ':under': 0.4 },
-    });
-    expect(day!.Update).toMatchObject({ ExpressionAttributeValues: { ':under': 2.5 } });
-    expect(month!.Update?.ConditionExpression).toBeUndefined();
-  });
-
-  test('names the limit that refused a hold', async () => {
-    dynamodb
-      .on(TransactWriteCommand)
-      .rejectsOnce(cancelled('ConditionalCheckFailed', 'None', 'None'))
-      .rejectsOnce(cancelled('None', 'ConditionalCheckFailed', 'None'));
-    const spend = store();
-    expect(await spend.hold(keys, 0.1, { caller: 0.4, day: 2.5 })).toBe('caller');
-    expect(await spend.hold(keys, 0.1, { caller: 0.4, day: 2.5 })).toBe('team');
-  });
-
   test('tries a transaction again when another on the same counters cancelled it', async () => {
     dynamodb
       .on(TransactWriteCommand)
-      .rejectsOnce(cancelled('None', 'TransactionConflict', 'None'))
+      .rejectsOnce(cancelled('None', 'TransactionConflict'))
       .resolves({});
-    expect(await store().hold(keys, 0.1, { caller: 0.4, day: 2.5 })).toBeNull();
+    await store().add(keys, 0.1);
     expect(dynamodb.commandCalls(TransactWriteCommand)).toHaveLength(2);
   });
 
+  test("marks the caller's or the month's counter as over its limit, once", async () => {
+    dynamodb
+      .on(UpdateCommand)
+      .resolvesOnce({})
+      .rejectsOnce(
+        Object.assign(new Error('The conditional request failed'), {
+          name: 'ConditionalCheckFailedException',
+        })
+      );
+    const spend = store();
+    expect(await spend.markOver(keys, 'caller')).toBe(true);
+    expect(await spend.markOver(keys, 'month')).toBe(false);
+    const [caller, month] = dynamodb.commandCalls(UpdateCommand).map((call) => call.args[0].input);
+    expect(caller).toMatchObject({
+      Key: { pk: 'spend', sk: 'caller#reader-1#2026-10-12' },
+      ConditionExpression: 'attribute_not_exists(#overAt)',
+    });
+    expect(month!.Key).toEqual({ pk: 'spend', sk: 'month#2026-10' });
+  });
+
+  test('throws when a mark fails for any other reason', async () => {
+    dynamodb.on(UpdateCommand).rejects(new Error('table unavailable'));
+    await expect(store().markOver(keys, 'month')).rejects.toThrow('table unavailable');
+  });
+
   test('gives up with 503 when the counters stay busy', async () => {
-    dynamodb.on(TransactWriteCommand).rejects(cancelled('None', 'TransactionConflict', 'None'));
+    dynamodb.on(TransactWriteCommand).rejects(cancelled('None', 'TransactionConflict'));
     const error = await store()
       .add(keys, 0.1)
       .catch((caught: unknown) => caught);

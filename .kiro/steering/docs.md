@@ -23,6 +23,6 @@ fileMatchPattern: 'docs/**'
   | `deploy.md`       | deploying and manual account steps, troubleshooting                           |
   | `runbook.md`      | operating: alarms, budget, model changes, the index, records                  |
 
-- Use the vocabulary in `project.md` (reader, caller, exchange, conversation, hold, settle, allowance, cap).
+- Use the vocabulary in `project.md` (reader, caller, exchange, conversation, hold, settle, cap).
 - Never paste account IDs, ARNs, bucket names, tokens or a person's email address into a page.
 - Changing only `docs/` or Markdown starts neither pipeline.

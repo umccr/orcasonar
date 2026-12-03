@@ -1,104 +1,66 @@
-import { ApiError } from '../lib/errors';
-import { daysLeftInMonth, localDate, localMonth, secondsUntilMidnight } from '../lib/time';
+import { localDate, localMonth } from '../lib/time';
 
 /**
- * Keeping chat under its monthly budget.
+ * Watching chat's spend. Two limits warn the team; neither ever refuses an answer.
  *
- * - The team's allowance for today is what is left of the month's budget, divided by the days left, today included.
- *   Unused budget carries forward; a heavy day leaves less for the rest of the month.
- * - Each caller (a reader's Cognito `sub`, or a machine client's ID) has a daily cap, so one person cannot use up a
- *   day for everyone.
- * - Both reset at midnight in Melbourne.
+ * - Each caller (a reader's Cognito `sub`, or a machine client's ID) has a daily cap, reset at midnight in Melbourne.
+ *   Some readers need more on some days, so going over it only tells the team.
+ * - The month's spend is watched against the month's budget, and the team is told once it reaches
+ *   `monthlyWarningShare` of it (95%).
  *
- * Before an answer, the most it can cost is held against the caller's and the team's spend, checked against both
- * limits in the same write, so answers asked at the same moment, even on different Lambda instances, cannot all pass a
- * check that each would pass alone. Once the answer's cost is known, from the tokens actually used, it replaces the
- * hold; when it never becomes known (the model call failed part way), the hold stays as the cost. A caller can still
- * go slightly over a limit with the answer that crosses it; the next request is refused.
+ * Before an answer, the most it can cost is held against the caller's and the month's spend, so answers in flight count
+ * towards the limits. Once the answer's cost is known, from the tokens actually used, it replaces the hold; when it
+ * never becomes known (the model call failed part way), the hold stays as the cost.
+ *
+ * An answer asked once the spend has reached a limit goes ahead all the same. The first such answer reports it: once a
+ * day for each caller, and once a month for the month. The only hard stop is the AWS Budgets backstop, which denies
+ * Bedrock to the chat function once the month's budget is spent.
  */
 
 export interface BudgetLimits {
   readonly monthlyUsd: number;
+  /** The share of the month's budget whose spending warns the team. */
+  readonly monthlyWarningShare: number;
   readonly callerDailyUsd: number;
 }
 
-/** Spend so far, in US dollars. */
+/** Spend so far, in US dollars: the month's, and the caller's today. */
 export interface Spend {
   readonly month: number;
-  readonly day: number;
   readonly caller: number;
 }
 
 export interface SpendKeys {
   readonly month: string;
-  readonly day: string;
   readonly caller: string;
 }
 
-/** The limit that refused an answer. */
-export type OverBudget = 'caller' | 'team';
-
-/**
- * `429 over-budget`, naming the limit that refused, so the refusal can be logged with it: a caller's cap refuses one
- * reader, the team's allowance every reader until midnight.
- */
-export class OverBudgetError extends ApiError {
-  constructor(
-    readonly limit: OverBudget,
-    retryAfter: number
-  ) {
-    super(
-      429,
-      'over-budget',
-      limit === 'caller'
-        ? "You have used today's allowance for answers. It resets at midnight; Search still works."
-        : "Today's allowance for answers is used up for everyone. It resets at midnight; Search still works.",
-      retryAfter
-    );
-  }
-}
+/** A limit that warns: the caller's daily cap, or the month's warning level. */
+export type Limit = 'caller' | 'month';
 
 export interface SpendStore {
   spent(keys: SpendKeys): Promise<Spend>;
-  /** Adds `usd`, which may be negative, to the month's, the day's and the caller's spend: all three, or none. */
+  /** Adds `usd`, which may be negative, to the month's and the caller's spend: both, or neither. */
   add(keys: SpendKeys, usd: number): Promise<void>;
   /**
-   * Adds `usd` as `add` does, but only while the caller's spend is under `limits.caller` and the day's is under
-   * `limits.day`, checked in the same write. Returns the limit that refused it, if one did.
+   * Marks the caller's spend (`caller`) or the month's (`month`) as over its limit. True only for the first mark on
+   * its counter, so that of answers asked at the same moment, one reports it.
    */
-  hold(
-    keys: SpendKeys,
-    usd: number,
-    limits: { readonly caller: number; readonly day: number }
-  ): Promise<OverBudget | null>;
+  markOver(keys: SpendKeys, limit: Limit): Promise<boolean>;
 }
 
-export interface Allowance {
-  readonly allowed: boolean;
-  readonly reason?: OverBudget;
-  readonly teamDailyUsd: number;
-  readonly spent: Spend;
-  /** Seconds until midnight in Melbourne, when both limits reset. */
-  readonly retryAfter: number;
-}
+/** What each limit is, in US dollars. */
+export const limitUsd = (limit: Limit, limits: BudgetLimits): number =>
+  limit === 'caller' ? limits.callerDailyUsd : limits.monthlyUsd * limits.monthlyWarningShare;
 
-export const allowance = (spent: Spend, limits: BudgetLimits, now: Date): Allowance => {
-  const spentBeforeToday = Math.max(0, spent.month - spent.day);
-  const teamDailyUsd = Math.max(0, limits.monthlyUsd - spentBeforeToday) / daysLeftInMonth(now);
-  const retryAfter = secondsUntilMidnight(now);
-  if (spent.caller >= limits.callerDailyUsd) {
-    return { allowed: false, reason: 'caller', teamDailyUsd, spent, retryAfter };
-  }
-  if (spent.day >= teamDailyUsd) {
-    return { allowed: false, reason: 'team', teamDailyUsd, spent, retryAfter };
-  }
-  return { allowed: true, teamDailyUsd, spent, retryAfter };
-};
+/** The limits that the spend has reached. */
+export const reached = (spent: Spend, limits: BudgetLimits): Limit[] =>
+  (['caller', 'month'] as const).filter((limit) => spent[limit] >= limitUsd(limit, limits));
 
-export const spendKeys = (callerId: string, now: Date): SpendKeys => {
-  const day = localDate(now);
-  return { month: localMonth(now), day, caller: `${callerId}#${day}` };
-};
+export const spendKeys = (callerId: string, now: Date): SpendKeys => ({
+  month: localMonth(now),
+  caller: `${callerId}#${localDate(now)}`,
+});
 
 /**
  * What an answer is held at until its cost is known: more than the most expensive answer the per-request limits allow,
@@ -106,11 +68,26 @@ export const spendKeys = (callerId: string, now: Date): SpendKeys => {
  */
 export const ANSWER_HOLD_USD = 0.1;
 
-/** Allowance held for one answer, until `Budget.settle` replaces it with what the answer cost. */
+/** Spend held for one answer, until `Budget.settle` replaces it with what the answer cost. */
 export interface Hold {
   readonly keys: SpendKeys;
   readonly usd: number;
 }
+
+/** A limit an answer was the first to be asked over: what was spent against it, and the limit, in dollars. */
+export interface Overrun {
+  readonly limit: Limit;
+  readonly spentUsd: number;
+  readonly limitUsd: number;
+}
+
+export interface Reservation {
+  readonly hold: Hold;
+  /** The limits to warn the team about: those this answer is the first to be asked over, today or this month. */
+  readonly overruns: readonly Overrun[];
+}
+
+const cents = (usd: number) => Math.round(usd * 100) / 100;
 
 export class Budget {
   constructor(
@@ -120,25 +97,25 @@ export class Budget {
   ) {}
 
   /**
-   * Holds the most an answer can cost against today's allowance, the caller's and the team's, before any of it is
-   * spent. Throws `OverBudgetError`, a `429 over-budget`, when either is used up.
+   * Holds the most an answer can cost against the caller's and the month's spend, before any of it is spent, and names
+   * the limits the spend had already reached, if this answer is the first to be asked over them.
    */
-  async reserve(callerId: string): Promise<Hold> {
-    const now = this.clock();
-    const keys = spendKeys(callerId, now);
-    const result = allowance(await this.store.spent(keys), this.limits, now);
-    // The team's limit can be checked on the day's spend alone: the month's spend less the day's is what was spent
-    // before today, which today's writes, adding to both, leave unchanged.
-    const refused = result.allowed
-      ? await this.store.hold(keys, ANSWER_HOLD_USD, {
-          caller: this.limits.callerDailyUsd,
-          day: result.teamDailyUsd,
-        })
-      : result.reason;
-    if (refused) {
-      throw new OverBudgetError(refused, result.retryAfter);
+  async reserve(callerId: string): Promise<Reservation> {
+    const keys = spendKeys(callerId, this.clock());
+    const spent = await this.store.spent(keys);
+    await this.store.add(keys, ANSWER_HOLD_USD);
+    const overruns: Overrun[] = [];
+    for (const limit of reached(spent, this.limits)) {
+      // A mark that cannot be written warns all the same: twice is better than not at all.
+      if (await this.store.markOver(keys, limit).catch(() => true)) {
+        overruns.push({
+          limit,
+          spentUsd: cents(spent[limit]),
+          limitUsd: cents(limitUsd(limit, this.limits)),
+        });
+      }
     }
-    return { keys, usd: ANSWER_HOLD_USD };
+    return { hold: { keys, usd: ANSWER_HOLD_USD }, overruns };
   }
 
   /** Replaces the hold with what the answer cost, on the day it was held. */

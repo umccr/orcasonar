@@ -1,6 +1,6 @@
 /**
  * What an exchange costs, from the token counts Bedrock returns with every answer. The budget counts dollars rather
- * than questions, so a long answer costs more of the allowance than a short one.
+ * than questions, so a long answer costs more of the budget than a short one.
  */
 
 export interface Usage {

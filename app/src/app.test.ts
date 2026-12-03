@@ -430,50 +430,61 @@ describe('POST /chat, accounting', () => {
     expect(stolen.status).toBe(403);
     expect(await callerSpend(deps, 'reader-2')).toBe(0);
   });
+});
 
-  test('lets only one of several answers asked at once through at the edge of the cap', async () => {
+describe('POST /chat, over a limit', () => {
+  const overLimit = (deps: FakeDeps) =>
+    deps.logs.filter((line) => line['outcome'] === 'over-limit');
+
+  // A limit warns the team, through an alarm on this line; it never stops a reader.
+  test('answers a reader over the cap, and logs the first answer of the day asked over it', async () => {
     const { app, deps } = setup();
-    await deps.spend.add(spendKeys('reader-1', deps.clock()), 0.35);
+    await deps.spend.add(spendKeys('reader-1', deps.clock()), 1.5);
+    const first = await app.request(post('/chat', { query: 'Hello?' }), undefined, READER);
+    expect(first.status).toBe(200);
+    const { exchangeId } = (await first.json()) as { exchangeId: string };
+    const second = await app.request(post('/chat', { query: 'Again?' }), undefined, READER);
+    expect(second.status).toBe(200);
+    expect(overLimit(deps)).toEqual([
+      {
+        outcome: 'over-limit',
+        exchangeId,
+        caller: 'reader-1',
+        limit: 'caller',
+        spentUsd: 1.5,
+        limitUsd: 1,
+      },
+    ]);
+    expect(deps.auditStore.entries.map((entry) => entry.outcome)).toEqual(['answered', 'answered']);
+  });
+
+  test("answers everyone past 95% of the month's budget, and logs it once with that limit", async () => {
+    const { app, deps } = setup();
+    await deps.spend.add(spendKeys('reader-0', deps.clock()), 48);
+    const other = { requestContext: { authorizer: { sub: 'reader-2', clientId: 'docs-app' } } };
+    for (const caller of [READER, other]) {
+      const response = await app.request(post('/chat', { query: 'Hello?' }), undefined, caller);
+      expect(response.status).toBe(200);
+    }
+    expect(overLimit(deps)).toEqual([
+      expect.objectContaining({ caller: 'reader-1', limit: 'month', spentUsd: 48, limitUsd: 47.5 }),
+    ]);
+  });
+
+  test('answers every question asked at once at the edge of the cap', async () => {
+    const { app, deps } = setup();
+    await deps.spend.add(spendKeys('reader-1', deps.clock()), 0.95);
     const responses = await Promise.all(
       [1, 2, 3, 4].map(() =>
         app.request(post('/chat', { query: 'How do I add a site?' }), undefined, READER)
       )
     );
-    expect(responses.map((response) => response.status).sort()).toEqual([200, 429, 429, 429]);
-    // Over the cap by at most the one answer that crossed it.
-    expect(await callerSpend(deps)).toBeLessThan(0.4 + ANSWER_HOLD_USD);
+    expect(responses.map((response) => response.status)).toEqual([200, 200, 200, 200]);
+    expect(await callerSpend(deps)).toBeGreaterThan(1);
   });
 });
 
 describe('POST /chat, refused', () => {
-  test('429 with Retry-After once the reader used today’s allowance', async () => {
-    const { app, deps } = setup();
-    await deps.spend.add(spendKeys('reader-1', deps.clock()), 0.5);
-    const response = await app.request(post('/chat', { query: 'Hello?' }), undefined, READER);
-    expect(response.status).toBe(429);
-    expect(Number(response.headers.get('retry-after'))).toBeGreaterThan(0);
-    expect(await response.json()).toMatchObject({ error: { code: 'over-budget' } });
-    expect(deps.logs).toEqual([
-      {
-        outcome: 'over-budget',
-        exchangeId: expect.any(String),
-        caller: 'reader-1',
-        limit: 'caller',
-      },
-    ]);
-  });
-
-  // Every reader is refused until midnight then, which raises an alarm.
-  test("logs a refusal for the team's allowance with that limit", async () => {
-    const { app, deps } = setup({ limits: { monthlyUsd: 1, callerDailyUsd: 0.4 } });
-    await deps.spend.add(spendKeys('reader-0', deps.clock()), 1);
-    const response = await app.request(post('/chat', { query: 'Hello?' }), undefined, READER);
-    expect(response.status).toBe(429);
-    expect(deps.logs).toEqual([
-      { outcome: 'over-budget', exchangeId: expect.any(String), caller: 'reader-1', limit: 'team' },
-    ]);
-  });
-
   test.each([
     ['an empty query', { query: '   ' }],
     // The guardrail's grounding check refuses a longer query, so the model could never answer it.
@@ -694,50 +705,6 @@ describe('audit log, written', () => {
       expect.objectContaining({ outcome: 'failed', question: 'And publish it?' }),
     ]);
     expect(deps.auditStore.entries[0]).not.toHaveProperty('answer');
-  });
-
-  // Who was refused and what they asked, like a failed answer; the logs carry the limit, under the same exchange ID.
-  test('keeps a refusal in the audit log as a failed exchange, under the exchange ID it logs', async () => {
-    const { app, deps } = setup();
-    await deps.spend.add(spendKeys('reader-1', deps.clock()), 0.5);
-    const response = await app.request(
-      post('/chat', { query: 'How do I add a site?', sites: ['platform'] }),
-      undefined,
-      ASKER
-    );
-    expect(response.status).toBe(429);
-    expect(deps.auditStore.entries).toEqual([
-      expect.objectContaining({
-        exchangeId: deps.logs[0]!['exchangeId'],
-        conversationId: expect.stringMatching(/^c_/),
-        callerId: 'reader-1',
-        email: 'reader@umccr.org',
-        clientId: 'docs-app',
-        question: 'How do I add a site?',
-        sites: ['platform'],
-        outcome: 'failed',
-        errorCode: 'over-budget',
-      }),
-    ]);
-    expect(deps.auditStore.entries[0]).not.toHaveProperty('answer');
-    expect(JSON.stringify(deps.logs)).not.toContain('umccr.org');
-  });
-
-  test('refuses all the same when the refusal cannot be audited, and logs that', async () => {
-    const { app, deps } = setup();
-    await deps.spend.add(spendKeys('reader-1', deps.clock()), 0.5);
-    deps.auditStore.put = async (entry) => {
-      throw new Error(`Cannot write "${entry.question}"`);
-    };
-    const response = await app.request(post('/chat', { query: 'Hello?' }), undefined, READER);
-    expect(response.status).toBe(429);
-    expect(deps.logs).toContainEqual(
-      expect.objectContaining({
-        outcome: 'write-error',
-        write: 'audit',
-        detail: 'Cannot write "[removed]"',
-      })
-    );
   });
 
   test('answers as it would when the audit entry cannot be saved, and logs that', async () => {

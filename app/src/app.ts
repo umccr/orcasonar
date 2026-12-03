@@ -18,8 +18,7 @@ import {
   auditWindow,
   usageByCaller,
 } from './services/audit';
-import type { Budget, Hold } from './services/budget';
-import { OverBudgetError } from './services/budget';
+import type { Budget } from './services/budget';
 import type { Caller, ChatDeps, ChatEvent, ChatRequest, ChatResult } from './services/chat';
 import { answerQuestion } from './services/chat';
 import { parseDocumentId } from './services/documents';
@@ -281,9 +280,6 @@ export const createApp = (deps: AppDeps) => {
 
   app.onError((error, c) => {
     if (error instanceof ApiError) {
-      if (error.retryAfter !== undefined) {
-        c.header('Retry-After', String(error.retryAfter));
-      }
       return c.json(error.body(), error.status);
     }
     deps.log({ outcome: 'error', ...errorDetail(error) });
@@ -295,10 +291,7 @@ export const createApp = (deps: AppDeps) => {
    * An exchange that got no answer goes in the audit log as `failed`, with the code the client saw. An entry that
    * cannot be saved is logged, and changes nothing for the client.
    */
-  const auditFailure = async (
-    request: Pick<ChatRequest, 'caller' | 'question' | 'sites' | 'conversationId' | 'exchangeId'>,
-    code: ErrorCode
-  ): Promise<void> => {
+  const auditFailure = async (request: ChatRequest, code: ErrorCode): Promise<void> => {
     try {
       await deps.audit.put({
         exchangeId: request.exchangeId,
@@ -364,35 +357,26 @@ export const createApp = (deps: AppDeps) => {
     const caller = callerFrom(c, deps.devCaller);
     const body = await parseBody(c, ChatBody);
     const chat: ChatDeps = { ...deps, answerer: deps.answerer() };
-    const asked = {
+    // Last before answering: from here, answering the question settles what is held. The limits only warn: the first
+    // answer asked over a caller's cap today, or over the month's warning level, is logged, and an alarm counts it.
+    const { hold, overruns } = await deps.budget.reserve(caller.id);
+    const request: ChatRequest = {
       caller,
       question: body.query,
       sites: body.sites,
       conversationId: body.conversationId ?? newId('c'),
-      exchangeId: newId('x'),
-    };
-    // Last before answering: from here, answering the question settles what is held. A refusal is logged with the limit
-    // that refused it, which the alarm on the team's allowance counts, and kept in the audit log like a failed answer.
-    let hold: Hold;
-    try {
-      hold = await deps.budget.reserve(caller.id);
-    } catch (error) {
-      if (error instanceof OverBudgetError) {
-        deps.log({
-          outcome: 'over-budget',
-          exchangeId: asked.exchangeId,
-          caller: caller.id,
-          limit: error.limit,
-        });
-        await auditFailure(asked, error.code);
-      }
-      throw error;
-    }
-    const request: ChatRequest = {
-      ...asked,
       continuing: body.conversationId !== undefined,
+      exchangeId: newId('x'),
       hold,
     };
+    for (const overrun of overruns) {
+      deps.log({
+        outcome: 'over-limit',
+        exchangeId: request.exchangeId,
+        caller: caller.id,
+        ...overrun,
+      });
+    }
 
     if ((c.req.header('accept') ?? '').includes('text/event-stream')) {
       c.header('Cache-Control', 'no-store');

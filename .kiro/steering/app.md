@@ -23,8 +23,8 @@ The app is ES modules, bundled by esbuild into six Lambdas, and tested with Vite
 
 - **Requests** are validated with a zod schema per body in `app.ts`; the first problem becomes `400 invalid-request`.
   The environment is parsed the same way in `config/env.ts`.
-- **Errors** are thrown as `ApiError(status, code, message, retryAfter?)` from `lib/errors.ts`. Every error has the
-  shape `{"error": {"code", "message", "retryAfter"?}}`. Anything else thrown is logged for the operator and becomes
+- **Errors** are thrown as `ApiError(status, code, message)` from `lib/errors.ts`. Every error has the shape
+  `{"error": {"code", "message"}}`. Anything else thrown is logged for the operator and becomes
   `500 internal` for the client, or `503 unavailable` when an answer fails.
 - **The stream** is `meta`, `delta`…, `citations`, `done`; an `error` event ends it early. Catch errors inside the
   stream's callback, not in `streamSSE`'s `onError`, which would also send the raw error message (with account IDs and
@@ -43,7 +43,8 @@ The app is ES modules, bundled by esbuild into six Lambdas, and tested with Vite
   field, so nothing the audit log adds (email, client, cost, tokens, model, guardrail) reaches it.
 - **Writes after an answer are best-effort.** A turn, record or audit entry that fails to save is logged as
   `write-error`, and `done` still follows.
-- **Budget time** is Melbourne's (`lib/time.ts`): allowances renew at midnight there. Records are filed by UTC date.
+- **Budget time** is Melbourne's (`lib/time.ts`): a caller's cap, and the month, renew at midnight there. Records are
+  filed by UTC date.
 - **IDs** are `c_` (conversation) and `x_` (exchange) plus 32 hex characters (`lib/ids.ts`); requests are checked
   against that pattern.
 - **`ConverseStream` gets no `temperature`** or other sampling parameter: Claude Sonnet 5 refuses it.
@@ -61,23 +62,24 @@ The app is ES modules, bundled by esbuild into six Lambdas, and tested with Vite
 Alarms count `outcome` values through metric filters. Renaming one silently stops its alarm; see the change-together
 steering.
 
-| `outcome`                                | Logged by                                | Counted by                                        |
-| ---------------------------------------- | ---------------------------------------- | ------------------------------------------------- |
-| `answered`, `not-covered`                | chat, for each answer                    |                                                   |
-| `stream-error`, `answer-error`           | chat, with the error's `code`            | `AnswersFailedAlarm` when `code` is `unavailable` |
-| `error`                                  | either API function, an unexpected error | `AnswersFailedAlarm`, for the chat function's     |
-| `settle-error`, `write-error`            | chat, after an answer                    | `WritesFailedAlarm`                               |
-| `audit-read`                             | audit, for each read                     |                                                   |
-| `parameter-error`                        | chat, when SSM cannot be read            |                                                   |
-| `over-budget`                            | chat, with `caller` and `limit`          | `TeamAllowanceSpentAlarm` when `limit` is `team`  |
-| `token-refused`                          | authorizer, with its `reason`            |                                                   |
-| `started`, `job-running`, `job-complete` | ingest run, `job-complete` with counts   |                                                   |
-| `job-failed`                             | ingest run                               | `IngestJobsFailedAlarm`                           |
+| `outcome`                                | Logged by                                | Counted by                                             |
+| ---------------------------------------- | ---------------------------------------- | ------------------------------------------------------ |
+| `answered`, `not-covered`                | chat, for each answer                    |                                                        |
+| `stream-error`, `answer-error`           | chat, with the error's `code`            | `AnswersFailedAlarm` when `code` is `unavailable`      |
+| `error`                                  | either API function, an unexpected error | `AnswersFailedAlarm`, for the chat function's          |
+| `settle-error`, `write-error`            | chat, after an answer                    | `WritesFailedAlarm`                                    |
+| `audit-read`                             | audit, for each read                     |                                                        |
+| `parameter-error`                        | chat, when SSM cannot be read            |                                                        |
+| `over-limit`                             | chat, with `caller` and `limit`          | `MonthlyBudgetNearlySpentAlarm`, `CallerCapSpentAlarm` |
+| `token-refused`                          | authorizer, with its `reason`            |                                                        |
+| `started`, `job-running`, `job-complete` | ingest run, `job-complete` with counts   |                                                        |
+| `job-failed`                             | ingest run                               | `IngestJobsFailedAlarm`                                |
 
-`over-budget` names the `limit` that refused, `caller` or `team`; the refusal also goes in the audit log as `failed`
-with `errorCode` `over-budget`. `token-refused` names its `reason`: `expired`, `wrong-client`, `invalid`,
+`over-limit` is logged once a day for each caller and once a month for the month, by the first answer asked once spend
+has reached the `limit`, `caller` (the daily cap) or `month` (95% of the month's budget), with `spentUsd` and
+`limitUsd`; the answer goes ahead. `token-refused` names its `reason`: `expired`, `wrong-client`, `invalid`,
 `keys-unavailable` or `unexpected`. `job-complete` carries `documentsFailed` and `metadataMissing`. No alarm counts
-those two; only `TeamAllowanceSpentAlarm` notifies anyone, on the account's alerts channel.
+those two; only the two alarms on `over-limit` notify anyone, on the account's alerts channel, as they fire.
 
 ## The Sonar table
 
@@ -86,15 +88,14 @@ One DynamoDB table, `OrcaSonarTable-<stage>`, keyed `pk` and `sk`, with TTL on `
 | Item                         | `pk`                 | `sk`                               | Expires                    |
 | ---------------------------- | -------------------- | ---------------------------------- | -------------------------- |
 | a caller's spend today       | `spend`              | `caller#<sub>#<YYYY-MM-DD>`        | 40 days after last change  |
-| the team's spend today       | `spend`              | `day#<YYYY-MM-DD>`                 | 40 days after last change  |
 | the month's spend            | `spend`              | `month#<YYYY-MM>`                  | 400 days after last change |
 | a conversation's turn        | `conversation#<c_…>` | `turn#<ISO time>`, with `owner`    | 30 days                    |
 | an exchange in the audit log | `audit#<c_…>`        | `<ISO time>#<x_…>`, with `auditPk` | 30 days                    |
 | the stale mark               | `ingest`             | `stale`, with `at` and `revision`  | never                      |
 | the job started for the mark | `ingest`             | `job`, with `jobId` and `revision` | never                      |
 
-- The three spend counters change together in one transaction; a hold is conditional on the caller's and the day's
-  counters being under their limits.
+- The two spend counters change together in one transaction, and a hold is never refused. A caller's or the month's
+  counter over its limit gets `overAt`, set only where it is not set yet, so one answer logs `over-limit` for it.
 - Index `audit-by-time` (`auditPk`, `at`) lists audit entries by time. Index `audit-by-caller` (`callerId`, `at`)
   lists one caller's entries for history, projects only `conversationId`, `question` and `outcome`, and only the query
   function may query it.

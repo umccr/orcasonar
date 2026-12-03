@@ -1,6 +1,6 @@
 /**
- * Calendar arithmetic in UMCCR's time zone. Budgets reset at midnight in Melbourne, not UTC, so a reader's allowance
- * renews overnight rather than mid-afternoon.
+ * Calendar arithmetic in UMCCR's time zone. A reader's daily cap, and the month's spend, start again at midnight in
+ * Melbourne, not UTC, so they renew overnight rather than mid-afternoon.
  */
 
 export const TIME_ZONE = 'Australia/Melbourne';
@@ -12,10 +12,6 @@ const parts = (now: Date) => {
       year: 'numeric',
       month: '2-digit',
       day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-      hourCycle: 'h23',
     })
       .formatToParts(now)
       .map((part) => [part.type, part.value])
@@ -24,9 +20,6 @@ const parts = (now: Date) => {
     year: Number(values.year),
     month: Number(values.month),
     day: Number(values.day),
-    hour: Number(values.hour),
-    minute: Number(values.minute),
-    second: Number(values.second),
   };
 };
 
@@ -40,16 +33,3 @@ export const localDate = (now: Date): string => {
 
 /** `2026-10`: the month in Melbourne. */
 export const localMonth = (now: Date): string => localDate(now).slice(0, 7);
-
-/** Days left in Melbourne's month, today included: 1 on the last day. */
-export const daysLeftInMonth = (now: Date): number => {
-  const { year, month, day } = parts(now);
-  const daysInMonth = new Date(Date.UTC(year, month, 0)).getUTCDate();
-  return daysInMonth - day + 1;
-};
-
-/** Seconds until the next midnight in Melbourne, at least 1. */
-export const secondsUntilMidnight = (now: Date): number => {
-  const { hour, minute, second } = parts(now);
-  return Math.max(1, 24 * 60 * 60 - (hour * 3600 + minute * 60 + second));
-};

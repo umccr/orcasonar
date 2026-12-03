@@ -33,8 +33,8 @@ check flags answers the passages do not support.
 | Callers   | the docs chat panel and OrcaUI; in beta, also the `localhost` client for portal apps run locally                  | other portal apps, a machine client, AgentCore Gateway offering the API to agents as MCP tools |
 | Sources   | the documentation docs.umccr.org exports, in one data source, `docs`                                              | OrcaBus API docs, OrcaHouse schemas, OrcaBus APIs, each with its own access rules              |
 | Modes     | Ask, answered by Claude; Search, passages without a model                                                         | Plan: Claude with agentic retrieval, at about three times the cost of Ask                      |
-| Endpoints | `/chat`, `/chat/history`, `/search`, `/documents/{id}`, `/feedback`, `/audit/*`; `/health` and the API docs, open | `/sources`, what is indexed; `/usage`, the caller's allowance left today                       |
-| Watching  | alarms in CloudWatch, the team's spent allowance on the alerts Slack channel, and the AWS Budgets backstop        | a Synthetics canary                                                                            |
+| Endpoints | `/chat`, `/chat/history`, `/search`, `/documents/{id}`, `/feedback`, `/audit/*`; `/health` and the API docs, open | `/sources`, what is indexed; `/usage`, the caller's spend today against the cap                |
+| Watching  | alarms in CloudWatch, spend over a limit on the alerts Slack channel, and the AWS Budgets backstop                | a Synthetics canary                                                                            |
 
 ## Where it fits
 
@@ -58,9 +58,10 @@ Every change keeps to these; [design.md](design.md) has the reasons.
 2. **No code of ours runs without a valid token.** WAF filters first, API Gateway answers the open routes itself, and
    every route that reaches a function needs the authorizer. A stack test fails if an open route reaches a Lambda.
 3. **Answers come from the documentation, with their sources.** No passages means no model call.
-4. **The budget counts dollars, not questions.** $50 a month in prod and $10 in beta, shared out by a team allowance
-   per day, a cap of $0.40 a day per caller and per-request limits that keep any answer under about 8 cents. AWS
-   Budgets is the backstop, and Search keeps working when the allowance is spent.
+4. **The budget counts dollars, not questions.** $50 a month in prod and $10 in beta, with a cap of $1 a day per
+   caller and per-request limits that keep any answer under about 8 cents. Going over the cap, or past 95% of the
+   month's budget, warns the team on Slack and never refuses an answer; AWS Budgets is the only hard stop, and
+   Search keeps working when it stops answers.
 5. **Questions are kept 30 days, and never logged.** Logs hold the caller's `sub` and the outcome, never the question,
    the answer or the email. The audit log keeps the email for the audit group only.
 6. **The data outlives the API.** The stateful stack holds the key, buckets, table, knowledge base and guardrail; the
@@ -128,7 +129,7 @@ prod, for pilot users ([deploy.md](deploy.md#step-7-prod)), with the open items 
 | conversation, turn  | exchanges that follow one another, `c_` and 32 hex characters; the last six turns go to the model                  |
 | Ask, Search, Plan   | Ask answers with Claude; Search returns passages without a model; Plan is a later mode                             |
 | hold, settle        | the $0.10 held against the budget before an answer, and replacing it with what the answer cost                     |
-| allowance, cap      | what the team may spend today, the month's budget left over the days left; what one caller may spend, $0.40        |
+| cap                 | what one caller is expected to spend in a day, $1; going over it warns the team, and refuses nothing               |
 | stale mark          | the note in the table that documents changed since the index was last brought up to date                           |
 | beta, prod          | the stages; beta runs in the dev account                                                                           |
 | stateful, stateless | the two stacks in each stage: the data, and everything else                                                        |

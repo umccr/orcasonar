@@ -254,11 +254,12 @@ aws apigateway get-account --query cloudwatchRoleArn --output text   # None: not
 
 ### Alerts
 
-Only `TeamAllowanceSpentAlarm` notifies anyone, as it fires and as it clears. It publishes to the stage account's
-`AwsChatBotTopic-alerts`, which AWS Chatbot posts to the alerts Slack channel (`alerts-dev` in dev, `alerts-prod` in
-prod). That topic was made by hand and is shared with OrcaBus: the stack names it but never sets its policy, whose
-default statement already lets the account's alarms publish. Every other alarm notifies no one; its state is in
-CloudWatch, and the logs and the audit log say what failed ([runbook](runbook.md#an-alarm-fired)).
+Only `MonthlyBudgetNearlySpentAlarm` and `CallerCapSpentAlarm`, spend over a limit, notify anyone, as they fire and not
+as they clear: the limits warn, and answers go on. They publish to the stage account's `AwsChatBotTopic-alerts`, which
+AWS Chatbot posts to the alerts Slack channel (`alerts-dev` in dev, `alerts-prod` in prod). That topic was made by hand
+and is shared with OrcaBus: the stack names it but never sets its policy, whose default statement already lets the
+account's alarms publish. Every other alarm notifies no one; its state is in CloudWatch, and the logs and the audit log
+say what failed ([runbook](runbook.md#an-alarm-fired)).
 
 The AWS Budgets backstop's notices go to the stack's own topic, the `BudgetTopicArn` output, not to the channel's: AWS
 Budgets may not publish there, and a budget's subscribers cannot change without replacing it. Nobody hears them until
@@ -531,8 +532,8 @@ Before calling a stage done:
 - [ ] The alarms exist and are `OK`:
       `aws cloudwatch describe-alarms --alarm-name-prefix UMCCR-OrcaSonar --query 'MetricAlarms[].[AlarmName, StateValue]'`
       in the stage account.
-- [ ] `TeamAllowanceSpentAlarm` reaches the alerts Slack channel ([alerts](#alerts)), as it fires and as it returns
-      to `OK` at its next evaluation:
+- [ ] `MonthlyBudgetNearlySpentAlarm` reaches the alerts Slack channel ([alerts](#alerts)) as it fires, and returns to
+      `OK` at its next evaluation without a post:
       `aws cloudwatch set-alarm-state --alarm-name <its name> --state-value ALARM --state-reason 'Checking alerts'`
 
 ## Troubleshooting
@@ -546,11 +547,10 @@ Before calling a stage done:
 | The knowledge base fails to create                                                                                      | permissions for the managed vector store and the Sonar key                                          | the stack event's reason                                                                                |
 | A stage stack is in `ROLLBACK_COMPLETE`                                                                                 | its first deploy failed and rolled back; CloudFormation cannot update it                            | delete the stack, fix the cause, and run the stage again                                                |
 | A pipeline's first run fails at its source                                                                              | the AWS Connector app cannot read `umccr/orcasonar`, or `main` is empty                             | step 4                                                                                                  |
-| `/chat` answers `unavailable`, with `AccessDeniedException` in the logs                                                 | model access, or the budget action attached `BudgetDenyPolicy` to the chat role                     | step 1; the [runbook](runbook.md#the-budget-ran-out)                                                    |
+| `/chat` answers `unavailable`, with `AccessDeniedException` in the logs                                                 | model access, or the budget action attached `BudgetDenyPolicy` to the chat role                     | step 1; the [runbook](runbook.md#spend-went-over-a-limit)                                               |
 | `/chat` answers `unavailable`; the log's `detail` says "explicit deny in a service control policy"                      | the organisation's region policy refuses ap-southeast-4, where the `au.` profile sends some answers | [the region policy](#the-organisations-region-policy): an organisation administrator adds the exception |
 | `/chat` answers `unavailable`; the log's `detail` says "not authorized to perform the required AWS Marketplace actions" | the account has not accepted the model's agreement                                                  | [model access](#model-access): an account administrator accepts it, once per model                      |
 | `/chat` answers `unavailable`; the log's `detail` says "`temperature` is deprecated for this model"                     | a chat function built before 2026-10-15, which sends `temperature`                                  | deploy the stateless stack                                                                              |
-| `/chat` answers `over-budget`                                                                                           | today's allowance is used                                                                           | the [runbook](runbook.md#the-budget-ran-out)                                                            |
 | The browser blocks the chat with a CORS error                                                                           | the docs host is not in `DOCS_ORIGINS` for the stage                                                | `infrastructure/stage/config.ts`, in step with docs-platform's `DOCS_DOMAIN_NAMES`                      |
 | Every call gets 401 with a fresh token                                                                                  | the token was issued to a client the authorizer does not allow, or by another stage's pool          | check the docs host and the stage match                                                                 |
 | 403 from every call                                                                                                     | WAF blocked the address: the rate limit or a managed rule                                           | the web ACL's sampled requests in the console                                                           |

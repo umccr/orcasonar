@@ -39,11 +39,18 @@ export const ANSWER_MODEL_ID = 'au.anthropic.claude-sonnet-5';
 export const ALLOWED_MODEL_IDS = [ANSWER_MODEL_ID, 'au.anthropic.claude-haiku-4-5-20251001-v1:0'];
 export const MODEL_REGIONS = ['ap-southeast-2', 'ap-southeast-4'];
 
-/** $50 a month in prod; dev is for testing and gets less. */
+/**
+ * $50 a month in prod; dev is for testing and gets less. The team is warned on Slack once the month's spend reaches
+ * `MONTHLY_WARNING_SHARE` of it, and the AWS Budgets backstop stops answers once it is all spent.
+ */
 const MONTHLY_BUDGET_USD: Record<OrcaSonarStage, number> = { BETA: 10, PROD: 50 };
+const MONTHLY_WARNING_SHARE = 0.95;
 
-/** What one reader may spend in a day: about 20 answers, so it takes four readers at their cap to use up a day. */
-const CALLER_DAILY_USD = 0.4;
+/**
+ * What one reader is expected to spend in a day, about 50 answers. Use varies by reader and by day, so going over it
+ * only warns the team on Slack; it never stops the reader.
+ */
+const CALLER_DAILY_USD = 1;
 
 /**
  * API Gateway access logs need the account's API Gateway CloudWatch role, which another stack sets: dev has it
@@ -89,7 +96,11 @@ export const getOrcaSonarStatelessStackProps = (
   answerModelId: ANSWER_MODEL_ID,
   allowedModelIds: ALLOWED_MODEL_IDS,
   modelRegions: MODEL_REGIONS,
-  budget: { monthlyUsd: MONTHLY_BUDGET_USD[stage], callerDailyUsd: CALLER_DAILY_USD },
+  budget: {
+    monthlyUsd: MONTHLY_BUDGET_USD[stage],
+    monthlyWarningShare: MONTHLY_WARNING_SHARE,
+    callerDailyUsd: CALLER_DAILY_USD,
+  },
   accessLogs: ACCESS_LOGS[stage],
   logRetention: stage === 'PROD' ? RetentionDays.THREE_MONTHS : RetentionDays.ONE_MONTH,
   alertEmails: ALERT_EMAILS[stage],

@@ -74,7 +74,9 @@ import {
 export interface OrcaSonarBudget {
   /** The month's budget for model calls and retrieval, in US dollars. */
   readonly monthlyUsd: number;
-  /** What one caller may spend in a day, in US dollars. */
+  /** The share of the month's budget whose spending warns the team, such as 0.95. */
+  readonly monthlyWarningShare: number;
+  /** What one caller is expected to spend in a day, in US dollars; going over it warns the team. */
   readonly callerDailyUsd: number;
 }
 
@@ -214,8 +216,9 @@ const staticGet = (
  *
  * Only routes that need a token reach a function: the open ones are answered by API Gateway from mock integrations.
  * A REST API rather than the HTTP API OrcaBus services use, because HTTP APIs cannot stream and stop at 30 seconds.
- * The functions run outside the VPC: they call nothing but AWS APIs. Only the team's spent allowance notifies anyone,
- * on the account's alerts Slack channel; the other alarms change state in CloudWatch only.
+ * The functions run outside the VPC: they call nothing but AWS APIs. Only spend over a limit, a caller's daily cap or
+ * 95% of the month's budget, notifies anyone, on the account's alerts Slack channel; the other alarms change state in
+ * CloudWatch only.
  */
 export class OrcaSonarStatelessStack extends Stack {
   constructor(scope: Construct, id: string, props: OrcaSonarStatelessStackProps) {
@@ -267,6 +270,7 @@ export class OrcaSonarStatelessStack extends Stack {
         GUARDRAIL_VERSION_PARAMETER: SSM_PARAMETERS.guardrailVersion,
         ANSWER_MODEL_ID: props.answerModelId,
         MONTHLY_BUDGET_USD: String(props.budget.monthlyUsd),
+        MONTHLY_WARNING_SHARE: String(props.budget.monthlyWarningShare),
         CALLER_DAILY_USD: String(props.budget.callerDailyUsd),
       },
     });
@@ -349,7 +353,7 @@ export class OrcaSonarStatelessStack extends Stack {
       'AlertsChannelTopic',
       this.formatArn({ service: 'sns', resource: ALERTS_CHANNEL_TOPIC_NAME })
     );
-    this.alarms(api, { chat, query, audit }, channel);
+    this.alarms(api, { chat, query, audit }, channel, props.budget);
 
     new StringParameter(this, 'ApiUrlParameter', {
       parameterName: SSM_PARAMETERS.apiUrl,
@@ -610,16 +614,18 @@ export class OrcaSonarStatelessStack extends Stack {
 
   /**
    * The API's alarms. The functions answer their own errors, a streamed answer's after its 200 has gone, so Lambda
-   * errors count only crashes and timeouts. Failed answers and the team's spent allowance are counted from the outcomes
-   * the chat function logs, and failed searches, documents and feedback from the API's 5XX responses.
+   * errors count only crashes and timeouts. Failed answers and spend over a limit are counted from the outcomes the
+   * chat function logs, and failed searches, documents and feedback from the API's 5XX responses.
    *
-   * Only the team's spent allowance, a cost leaving its bounds, tells `channel` as it fires and as it clears. The rest
-   * notify no one: their state is in CloudWatch, and the logs, and the audit log for answers, say what failed.
+   * Only spend over a limit, a cost leaving its bounds, tells `channel`, as it fires and not as it clears: the limits
+   * warn, and answers go on. The rest notify no one: their state is in CloudWatch, and the logs, and the audit log for
+   * answers, say what failed.
    */
   private alarms(
     api: RestApi,
     fns: { chat: NodejsFunction; query: NodejsFunction; audit: NodejsFunction },
-    channel: ITopic
+    channel: ITopic,
+    budget: OrcaSonarStatelessStackProps['budget']
   ): void {
     for (const [name, fn] of Object.entries({
       Chat: fns.chat,
@@ -660,21 +666,30 @@ export class OrcaSonarStatelessStack extends Stack {
       threshold: 1,
       period: Duration.hours(1),
     });
-    const teamAllowanceSpent = this.outcomeAlarm('TeamAllowanceSpent', fns.chat, {
-      description:
-        "OrcaSonar's team allowance for today is spent: every reader is refused answers until midnight in " +
-        'Melbourne. The chat function logs each refusal as outcome over-budget with limit team, and the audit ' +
-        'log keeps it as a failed exchange with error code over-budget.',
-      pattern: FilterPattern.all(
-        outcome('over-budget'),
-        FilterPattern.stringValue('$.limit', '=', 'team')
-      ),
-      threshold: 1,
-      period: Duration.hours(1),
-    });
+    // The chat function logs over-limit once a month for the month, and once a day for each caller, so each alarm is
+    // one new overrun, and a short period lets the next one alarm again.
+    const overLimit = (limit: string) =>
+      FilterPattern.all(outcome('over-limit'), FilterPattern.stringValue('$.limit', '=', limit));
     const notify = new SnsAction(channel);
-    teamAllowanceSpent.addAlarmAction(notify);
-    teamAllowanceSpent.addOkAction(notify);
+    this.outcomeAlarm('MonthlyBudgetNearlySpent', fns.chat, {
+      description:
+        `OrcaSonar's spend this month reached ${Math.round(budget.monthlyWarningShare * 100)}% of its ` +
+        `$${budget.monthlyUsd} budget. Answers go on until ` +
+        'AWS Budgets stops them, once the whole budget is spent, for the rest of the month. The chat function ' +
+        'logs it as outcome over-limit with limit month, spentUsd and limitUsd.',
+      pattern: overLimit('month'),
+      threshold: 1,
+      period: Duration.minutes(5),
+    }).addAlarmAction(notify);
+    this.outcomeAlarm('CallerCapSpent', fns.chat, {
+      description:
+        `A reader's (or a machine client's) spend on OrcaSonar answers today went over the ` +
+        `$${budget.callerDailyUsd} daily cap. Answers go on. The chat function logs it as outcome over-limit ` +
+        "with limit caller, the caller and the exchange; the audit log has the exchange, with the caller's email.",
+      pattern: overLimit('caller'),
+      threshold: 1,
+      period: Duration.minutes(5),
+    }).addAlarmAction(notify);
 
     new Alarm(this, 'ApiServerErrorsAlarm', {
       alarmDescription:

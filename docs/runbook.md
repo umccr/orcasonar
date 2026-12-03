@@ -5,10 +5,11 @@ deploy to beta, then to prod after approval.
 
 ## An alarm fired
 
-Only `TeamAllowanceSpentAlarm` tells anyone: AWS Chatbot posts it to the account's alerts Slack channel (SNS topic
-`AwsChatBotTopic-alerts`, `alerts-dev` or `alerts-prod`) as it fires and as it clears. The others notify no one: their
-state is in the CloudWatch console, and the logs below, and the audit log for answers, say what failed. In the stage
-account, an alarm's name starts with `UMCCR-OrcaSonarStatelessStack-` and the alarm's name below.
+Only `MonthlyBudgetNearlySpentAlarm` and `CallerCapSpentAlarm` tell anyone: AWS Chatbot posts them to the account's
+alerts Slack channel (SNS topic `AwsChatBotTopic-alerts`, `alerts-dev` or `alerts-prod`) as they fire, and says nothing
+as they clear. The others notify no one: their state is in the CloudWatch console, and the logs below, and the audit
+log for answers, say what failed. In the stage account, an alarm's name starts with `UMCCR-OrcaSonarStatelessStack-`
+and the alarm's name below.
 
 | Alarm                                                                 | What it means                                                                                                                                                          | Where to look                                                                                                                                                                                                               |
 | --------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -16,14 +17,15 @@ account, an alarm's name starts with `UMCCR-OrcaSonarStatelessStack-` and the al
 | `WritesFailedAlarm`                                                   | A reader got an answer, but its cost could not be settled (`settle-error`), or its turn, record or audit entry could not be saved (`write-error`; `write` says which). | The chat function's logs. An unsettled answer keeps its whole hold; a lost turn leaves the next follow-up without it; a lost record leaves the exchange out of evaluation, and a lost audit entry out of the audit log.     |
 | `ApiServerErrorsAlarm`                                                | Three 5XX responses within 15 minutes: searches, documents, feedback, history or audit reads that failed, or answers that failed before they started streaming.        | The query and audit functions' log lines with `outcome` `error`, and the chat function's for answers.                                                                                                                       |
 | `ChatErrorsAlarm`, `QueryErrorsAlarm`, `AuditErrorsAlarm`             | A function crashed or timed out; its own errors are answered, so they never count here.                                                                                | The function's logs, and its `Duration` against its timeout.                                                                                                                                                                |
-| `TeamAllowanceSpentAlarm`                                             | The team's allowance for today is spent: every reader is refused answers until midnight in Melbourne; Search still works.                                              | [The budget ran out](#the-budget-ran-out). The chat function's log lines with `outcome` `over-budget` and `limit` `team`; the audit log keeps each refusal as `failed` with `errorCode` `over-budget`.                      |
+| `MonthlyBudgetNearlySpentAlarm`                                       | This month's spend reached 95% of the month's budget. Answers go on until AWS Budgets stops them at 100%.                                                              | [Spend went over a limit](#spend-went-over-a-limit).                                                                                                                                                                        |
+| `CallerCapSpentAlarm`                                                 | A caller's spend today went over the daily cap. Answers go on.                                                                                                         | [Spend went over a limit](#spend-went-over-a-limit).                                                                                                                                                                        |
 | `IngestMarkErrorsAlarm`, `IngestErrorsAlarm`, `IngestJobsFailedAlarm` | Changed documents may not reach the index.                                                                                                                             | [The index is stale](#the-index-is-stale).                                                                                                                                                                                  |
 
 The failures, newest first, in CloudWatch Logs Insights on the function's log group:
 
 ```text
-fields @timestamp, outcome, code, error, detail, write, exchangeId, limit
-| filter outcome in ["stream-error", "answer-error", "error", "settle-error", "write-error", "over-budget"]
+fields @timestamp, outcome, code, error, detail, write, exchangeId
+| filter outcome in ["stream-error", "answer-error", "error", "settle-error", "write-error"]
 | sort @timestamp desc
 ```
 
@@ -49,35 +51,54 @@ fields @timestamp, jobId, documentsScanned, documentsFailed, metadataMissing, @m
 | sort @timestamp desc
 ```
 
-## Give back a reader's allowance
+## Spend went over a limit
 
-When readers were refused because of a fault of ours, or a tester needs more answers today, lower what they have
-spent. To give every reader more, raise `CALLER_DAILY_USD` in `infrastructure/stage/config.ts` instead.
+Answers go on: the limits only warn. Two limits are watched:
+
+- **A caller's daily cap**, $1 (`CALLER_DAILY_USD`). Use varies by reader and by day, so going over it is often fine.
+- **95% of the month's budget** (`MONTHLY_WARNING_SHARE` of `MONTHLY_BUDGET_USD`: $47.50 of $50 in prod, $9.50 of $10
+  in beta). At 100%, the AWS Budgets backstop stops answers for everyone until the next month.
+
+The first answer asked once a caller's spend has reached the cap (`limit` `caller`, once a day for each caller), or
+once the month's has reached its warning level (`limit` `month`, once a month), is logged by the chat function as
+`over-limit`, with what was spent (`spentUsd`) and the limit (`limitUsd`), and `CallerCapSpentAlarm` or
+`MonthlyBudgetNearlySpentAlarm` posts to the alerts Slack channel. Each returns to OK on its own five minutes later,
+without a post, ready for the next. On the chat function's log group:
+
+```text
+fields @timestamp, limit, caller, spentUsd, limitUsd, exchangeId
+| filter outcome = "over-limit"
+| sort @timestamp desc
+```
+
+- **Who**: `caller` is the reader's `sub`, or a machine client's ID. The audit log's entry for the `exchangeId` has the
+  reader's email, and `/audit/usage` gives each caller's questions and cost.
+- **A caller over the cap**: usually nothing to do. A caller asking far more than any reader would, such as a script in
+  a loop, is worth stopping at its source. To warn later, raise `CALLER_DAILY_USD` in
+  `infrastructure/stage/config.ts`.
+- **The month nearly spent**: about 5% of the budget is left before answers stop, $2.50 in prod. To keep answering,
+  raise `MONTHLY_BUDGET_USD` in `infrastructure/stage/config.ts` and deploy; it sets the AWS Budgets limit too.
+- **The AWS Budgets action fired**: the only hard stop. The chat role has `BudgetDenyPolicy` attached, and answers fail
+  with `unavailable`, because the month's Bedrock spend passed the budget. Raise the budget, or detach the policy from
+  the chat role once the next month starts.
+
+## Correct a caller's spend
+
+When answers failed because of a fault of ours and kept their holds, lower what they count, so that the month's spend,
+and the warnings, are right.
 
 Spend lives in the Sonar table (`/orcasonar/table-name`) under `pk` `spend`, each item with its `usd`:
-`caller#<sub>#<date>` for one reader's day, `day#<date>` for the team's and `month#<month>` for the month's, with
-dates in Melbourne. A reader's `sub` is the `caller` in the chat function's log lines. Lower all three by the same
-amount in one transaction, so they still agree:
+`caller#<sub>#<date>` for one caller's day and `month#<month>` for the month's, with dates in Melbourne. Each has
+`overAt` once its warning was logged. A reader's `sub` is the `caller` in the chat function's log lines. Lower both by
+the same amount in one transaction, so they still agree:
 
 ```sh
 TABLE=$(aws ssm get-parameter --name /orcasonar/table-name --query Parameter.Value --output text)
 USD=0.30   # what to give back
 item() { printf '{"Update":{"TableName":"%s","Key":{"pk":{"S":"spend"},"sk":{"S":"%s"}},"UpdateExpression":"ADD #usd :usd","ExpressionAttributeNames":{"#usd":"usd"},"ExpressionAttributeValues":{":usd":{"N":"-%s"}}}}' "$TABLE" "$1" "$USD"; }
 aws dynamodb transact-write-items --transact-items \
-  "[$(item 'caller#<sub>#2026-10-21'),$(item 'day#2026-10-21'),$(item 'month#2026-10')]"
+  "[$(item 'caller#<sub>#2026-10-21'),$(item 'month#2026-10')]"
 ```
-
-## The budget ran out
-
-Readers see "Today's allowance for answers is used up". Search keeps working. Each refusal is in the audit log as
-`failed` with `errorCode` `over-budget`. When it is the team's allowance, `TeamAllowanceSpentAlarm` posts to the
-alerts Slack channel, and clears an hour after the last refusal.
-
-- **Today's team allowance**: it renews at midnight in Melbourne. Nothing to do unless the month's budget should
-  change: `MONTHLY_BUDGET_USD` in `infrastructure/stage/config.ts`.
-- **The AWS Budgets action fired**: the chat role has `BudgetDenyPolicy` attached, and answers fail with
-  `unavailable`, because the month's Bedrock spend passed the budget. Raise the budget, or detach the policy from the
-  chat role once the next month starts.
 
 ## Move to another Claude model
 

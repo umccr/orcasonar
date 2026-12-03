@@ -42,7 +42,8 @@ The CDK app is CommonJS, run by ts-node, and tested with Jest and cdk-nag. Run `
   v3 acknowledgements.
 - **Tests** build both stage stacks for beta and prod and assert on the templates: only the open routes and CORS
   preflight are unauthenticated, the chat role can call only the `au.` profiles, the WAF body rules only count, and
-  only `TeamAllowanceSpentAlarm` notifies, on the account's hand-made `AwsChatBotTopic-alerts`.
+  only `MonthlyBudgetNearlySpentAlarm` and `CallerCapSpentAlarm` notify, as they fire, on the account's hand-made
+  `AwsChatBotTopic-alerts`.
 
 ## Deliberate, though it can look wrong
 

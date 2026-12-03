@@ -14,7 +14,8 @@ const schema = z.object({
   GUARDRAIL_VERSION_PARAMETER: z.string().min(1).optional(),
   ANSWER_MODEL_ID: z.string().min(1).optional(),
   MONTHLY_BUDGET_USD: z.coerce.number().positive().default(50),
-  CALLER_DAILY_USD: z.coerce.number().positive().default(0.4),
+  MONTHLY_WARNING_SHARE: z.coerce.number().positive().max(1).default(0.95),
+  CALLER_DAILY_USD: z.coerce.number().positive().default(1),
   MIN_SCORE: z.coerce.number().min(0).default(0),
   CORS_ALLOW_ORIGINS: z.string().default(''),
   /** The Cognito group whose members may read the audit log, or `*` for every caller; only the audit function has it. */

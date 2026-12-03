@@ -13,7 +13,7 @@ What runs in each stage, component by component, and how a question, ingestion, 
 | Query Lambda           | stateless | `/search`, `/documents/{id}`, `/feedback`, and the reader's own history (`/chat/history…`), which it reads through the audit log's index by caller.                                                                                                        |
 | Audit Lambda           | stateless | `/audit/*`, for members of the audit group (`admin` in the data-portal pool) only. Reads only the table, and logs every read with who made it.                                                                                                             |
 | Ingestion Lambdas      | stateless | One marks the index stale when an object under `docs/` changes; the other runs every 15 minutes and starts a job when one is needed ([ingestion](#ingestion)).                                                                                             |
-| Alarms and alerts      | stateless | Alarms on failed answers and writes, the team's spent allowance, 5XX responses, crashes and timeouts, and ingestion. Only the spent allowance notifies anyone: on the account's alerts Slack channel, as it fires and as it clears.                        |
+| Alarms and alerts      | stateless | Alarms on failed answers and writes, spend over a limit, 5XX responses, crashes and timeouts, and ingestion. Only spend over a limit notifies anyone: on the account's alerts Slack channel, as it fires.                                                  |
 | Budget backstop        | stateless | An AWS Budgets monthly budget on Bedrock that notifies at 80% and, at 100%, attaches a policy denying Bedrock to the chat role.                                                                                                                            |
 | Sonar KMS key          | stateful  | Encrypts the buckets, the table, the guardrail and the knowledge base's index. Rotated yearly.                                                                                                                                                             |
 | Ingest bucket          | stateful  | The knowledge base's only input. Only the docs platform's `docs-publisher` role writes, and only under `docs/`. Versioned, with replaced versions kept 30 days.                                                                                            |
@@ -29,9 +29,9 @@ stateful resources through SSM parameters under `/orcasonar/`.
 
 1. The chat panel posts the question to `/api/v1/chat` with the reader's ID token; WAF and the authorizer let it
    through.
-2. The chat Lambda holds $0.10 against the reader's cap and the team's allowance in one conditional write. Over
-   either, it answers `429 over-budget`, with `Retry-After` until midnight in Melbourne, and keeps the refusal in the
-   audit log as a failed exchange.
+2. The chat Lambda holds $0.10 against the reader's spend today and the month's. Over the reader's daily cap, or 95%
+   of the month's budget, it answers all the same; the first answer over each logs `over-limit`, which an alarm posts
+   to the alerts Slack channel.
 3. It sends `meta` (`exchangeId`, `conversationId`), loads the conversation's last six turns, and retrieves the top
    eight passages, filtered on `site` when the question is limited to sites. A follow-up such as "and in prod?" names
    little to search for, so it is searched for with the question before it.
@@ -80,16 +80,16 @@ Each passage keeps its page's `doc_id`, `site`, `title` and `url`, so sources be
 The chat Lambda prices each answer from the tokens Bedrock reports, at the model's rates, plus the retrieval and the
 guardrail's checks.
 
-- **Team allowance per day**: what is left of the month's budget, divided by the days left in the month, today
-  included.
-- **Caller cap per day**: $0.40.
+- **Caller cap per day**: $1. Use varies by reader and by day, so going over it only warns.
+- **Month**: a warning at 95% of the month's budget, and the AWS Budgets backstop at 100%.
 - **Per-request limits** ([api.md](api.md#limits)) keep any answer under about 8 cents.
-- **Holds**: before an answer, $0.10 is added to the caller's, the day's and the month's spend in one DynamoDB
-  transaction, conditional on the caller's and the day's being under their limits; the answer's cost then replaces it.
-  Answers asked at the same moment, on any number of Lambda instances, cannot all pass a check that each would pass
-  alone, so a caller goes over a limit by one answer at most.
-- **Backstop**: the AWS Budgets action. Budgets data updates only a few times a day, so the Lambda's own counters are
-  the real control.
+- **The limits warn**: an answer asked over the cap or the month's warning level goes ahead. The first over each, once
+  a day for a caller and once a month for the month, is logged as `over-limit`, through a conditional mark on the
+  caller's or the month's counter, and an alarm on that line posts to the alerts Slack channel.
+- **Holds**: before an answer, $0.10 is added to the caller's and the month's spend in one DynamoDB transaction, so
+  answers in flight count towards the limits; the answer's cost then replaces it.
+- **Backstop**: the AWS Budgets action, the only hard stop: once the month's Bedrock spend passes the budget, answers
+  stop for everyone until the next month. Budgets data updates only a few times a day, so it can stop them hours late.
 
 Both limits renew at midnight in Melbourne; the month's budget is in `infrastructure/stage/config.ts`.
 
