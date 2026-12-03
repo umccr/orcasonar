@@ -5,10 +5,11 @@ import {
   PutCommand,
   QueryCommand,
   TransactWriteCommand,
+  UpdateCommand,
 } from '@aws-sdk/lib-dynamodb';
 import { z } from 'zod';
 import { ApiError, invalidRequest } from '../lib/errors';
-import type { OverBudget, Spend, SpendKeys, SpendStore } from '../services/budget';
+import type { Limit, Spend, SpendKeys, SpendStore } from '../services/budget';
 import type { IngestState, StaleMark, StartedJob } from '../services/ingestion';
 import { HISTORY_TURNS } from '../services/prompt';
 import type { Turn } from '../services/prompt';
@@ -54,7 +55,7 @@ const cancellationReasons = (error: unknown): (string | undefined)[] | undefined
 const backoff = (attempt: number) =>
   new Promise((resolve) => setTimeout(resolve, Math.random() * 25 * 2 ** attempt));
 
-/** Spend counters: one per month, one per day, one per caller per day. */
+/** Spend counters: one per month, and one per caller per day. */
 export class DynamoSpendStore implements SpendStore {
   constructor(
     private readonly client: DynamoDBDocumentClient,
@@ -64,14 +65,13 @@ export class DynamoSpendStore implements SpendStore {
   private keys(keys: SpendKeys) {
     return {
       month: { pk: 'spend', sk: `month#${keys.month}` },
-      day: { pk: 'spend', sk: `day#${keys.day}` },
       caller: { pk: 'spend', sk: `caller#${keys.caller}` },
     };
   }
 
   /**
-   * Three strongly consistent reads. One batch read would do, but a throttled batch can come back without some of the
-   * counters, which would read as nothing spent; a read that fails throws instead, and the request is refused.
+   * Two strongly consistent reads. One batch read would do, but a throttled batch can come back without a counter,
+   * which would read as nothing spent; a read that fails throws instead, and the request fails.
    */
   async spent(keys: SpendKeys): Promise<Spend> {
     const items = this.keys(keys);
@@ -81,75 +81,36 @@ export class DynamoSpendStore implements SpendStore {
       );
       return Number(result.Item?.['usd'] ?? 0);
     };
-    const [month, day, caller] = await Promise.all([
-      usd(items.month),
-      usd(items.day),
-      usd(items.caller),
-    ]);
-    return { month, day, caller };
-  }
-
-  async add(keys: SpendKeys, usd: number): Promise<void> {
-    await this.write(keys, usd);
-  }
-
-  hold(
-    keys: SpendKeys,
-    usd: number,
-    limits: { readonly caller: number; readonly day: number }
-  ): Promise<OverBudget | null> {
-    return this.write(keys, usd, limits);
+    const [month, caller] = await Promise.all([usd(items.month), usd(items.caller)]);
+    return { month, caller };
   }
 
   /**
-   * One transaction, so the month's, the day's and the caller's spend never disagree. With limits, the caller's and
-   * the day's counters change only while under them. The SDK gives each attempt a client request token, so its own
-   * retries never add twice; a transaction cancelled by another on the same counters, as when answers settle at the
-   * same moment, is tried again here.
+   * One transaction, so the month's and the caller's spend never disagree. The SDK gives each attempt a
+   * client request token, so its own retries never add twice; a transaction cancelled by another on the same counters,
+   * as when answers settle at the same moment, is tried again here.
    */
-  private async write(
-    keys: SpendKeys,
-    usd: number,
-    limits?: { readonly caller: number; readonly day: number }
-  ): Promise<OverBudget | null> {
+  async add(keys: SpendKeys, usd: number): Promise<void> {
     const items = this.keys(keys);
-    const update = (key: Record<string, string>, days: number, under?: number) => ({
+    const update = (key: Record<string, string>, days: number) => ({
       Update: {
         TableName: this.tableName,
         Key: key,
         UpdateExpression: 'ADD #usd :usd SET #expiresAt = :expiresAt',
-        ...(under === undefined
-          ? {}
-          : { ConditionExpression: 'attribute_not_exists(#usd) OR #usd < :under' }),
         ExpressionAttributeNames: { '#usd': 'usd', '#expiresAt': 'expiresAt' },
-        ExpressionAttributeValues: {
-          ':usd': usd,
-          ':expiresAt': expiresIn(days * DAY),
-          ...(under === undefined ? {} : { ':under': under }),
-        },
+        ExpressionAttributeValues: { ':usd': usd, ':expiresAt': expiresIn(days * DAY) },
       },
     });
     for (let attempt = 1; ; attempt++) {
       try {
         await this.client.send(
           new TransactWriteCommand({
-            // In this order: a cancellation's reasons come back in the order of the items.
-            TransactItems: [
-              update(items.caller, 40, limits?.caller),
-              update(items.day, 40, limits?.day),
-              update(items.month, 400),
-            ],
+            TransactItems: [update(items.caller, 40), update(items.month, 400)],
           })
         );
-        return null;
+        return;
       } catch (error) {
         const reasons = cancellationReasons(error);
-        if (reasons?.[0] === 'ConditionalCheckFailed') {
-          return 'caller';
-        }
-        if (reasons?.[1] === 'ConditionalCheckFailed') {
-          return 'team';
-        }
         if (!reasons?.some((code) => TRANSIENT_CANCELLATIONS.includes(code ?? ''))) {
           throw error;
         }
@@ -158,6 +119,33 @@ export class DynamoSpendStore implements SpendStore {
         }
         await backoff(attempt);
       }
+    }
+  }
+
+  /** Sets `overAt` on the caller's or the month's counter, where it is not set yet. */
+  async markOver(keys: SpendKeys, limit: Limit): Promise<boolean> {
+    const items = this.keys(keys);
+    try {
+      await this.client.send(
+        new UpdateCommand({
+          TableName: this.tableName,
+          Key: limit === 'caller' ? items.caller : items.month,
+          UpdateExpression:
+            'SET #overAt = :now, #expiresAt = if_not_exists(#expiresAt, :expiresAt)',
+          ConditionExpression: 'attribute_not_exists(#overAt)',
+          ExpressionAttributeNames: { '#overAt': 'overAt', '#expiresAt': 'expiresAt' },
+          ExpressionAttributeValues: {
+            ':now': new Date().toISOString(),
+            ':expiresAt': expiresIn((limit === 'caller' ? 40 : 400) * DAY),
+          },
+        })
+      );
+      return true;
+    } catch (error) {
+      if ((error as { name?: string }).name === 'ConditionalCheckFailedException') {
+        return false;
+      }
+      throw error;
     }
   }
 }

@@ -1,7 +1,7 @@
 import type { AppDeps } from '../app';
 import { ApiError, invalidRequest } from '../lib/errors';
 import type { AnswerEvent, AnswerRequest, Answerer, GuardrailAction } from '../services/answer';
-import type { BudgetLimits, OverBudget, Spend, SpendKeys, SpendStore } from '../services/budget';
+import type { BudgetLimits, Limit, Spend, SpendKeys, SpendStore } from '../services/budget';
 import { Budget } from '../services/budget';
 import type { Turn } from '../services/prompt';
 import type { Passage, RetrieveOptions, Retriever } from '../services/retrieval';
@@ -26,32 +26,28 @@ export class MemorySpendStore implements SpendStore {
   async spent(keys: SpendKeys): Promise<Spend> {
     return {
       month: this.values.get(`month#${keys.month}`) ?? 0,
-      day: this.values.get(`day#${keys.day}`) ?? 0,
       caller: this.values.get(`caller#${keys.caller}`) ?? 0,
     };
   }
 
   async add(keys: SpendKeys, usd: number): Promise<void> {
-    for (const key of [`month#${keys.month}`, `day#${keys.day}`, `caller#${keys.caller}`]) {
+    for (const key of [`month#${keys.month}`, `caller#${keys.caller}`]) {
       // Rounded as DynamoDB, which adds decimals exactly, would leave it.
       this.values.set(key, Math.round(((this.values.get(key) ?? 0) + usd) * 1e9) / 1e9);
     }
   }
 
-  /** Checks and adds without awaiting in between, so concurrent holds are atomic, as DynamoDB's are. */
-  async hold(
-    keys: SpendKeys,
-    usd: number,
-    limits: { readonly caller: number; readonly day: number }
-  ): Promise<OverBudget | null> {
-    if ((this.values.get(`caller#${keys.caller}`) ?? 0) >= limits.caller) {
-      return 'caller';
+  /** Marked limits, by counter: `caller#…` or `month#…`. */
+  readonly over = new Set<string>();
+
+  /** Checks and marks without awaiting in between, so concurrent marks are atomic, as DynamoDB's are. */
+  async markOver(keys: SpendKeys, limit: Limit): Promise<boolean> {
+    const key = limit === 'caller' ? `caller#${keys.caller}` : `month#${keys.month}`;
+    if (this.over.has(key)) {
+      return false;
     }
-    if ((this.values.get(`day#${keys.day}`) ?? 0) >= limits.day) {
-      return 'team';
-    }
-    await this.add(keys, usd);
-    return null;
+    this.over.add(key);
+    return true;
   }
 }
 
@@ -251,7 +247,11 @@ export const fakeDeps = (
     stage: 'test',
     corsAllowOrigins: ['https://docs.dev.umccr.org'],
     minScore: 0,
-    budget: new Budget(spend, options.limits ?? { monthlyUsd: 50, callerDailyUsd: 0.4 }, clock),
+    budget: new Budget(
+      spend,
+      options.limits ?? { monthlyUsd: 50, monthlyWarningShare: 0.95, callerDailyUsd: 1 },
+      clock
+    ),
     conversations: conversationStore,
     retriever: staticRetriever,
     records: recordStore,

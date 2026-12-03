@@ -61,8 +61,9 @@ data: {"usage":{"inputTokens":4920,"outputTokens":388},"costUsd":0.0213}
 
 `delta` repeats. An `error` event (`{"code","message"}`) ends the stream early: keep what arrived and show the error.
 Without the `Accept` header, the response is one JSON object with `exchangeId`, `conversationId`, `answer`,
-`citations`, `usage` and `costUsd`. `costUsd` is what the answer cost in US dollars, as the reader's allowance counts
-it: the model's tokens, the guardrail's checks and the retrieval.
+`citations`, `usage` and `costUsd`. `costUsd` is what the answer cost in US dollars, as the budget counts it: the
+model's tokens, the guardrail's checks and the retrieval. The limits never refuse an answer; going over them warns the
+team.
 
 Deltas arrive in bursts. The guardrail checks the answer about 1,000 characters at a time before releasing it, so a
 short answer often arrives at once, several seconds after the question. A client that wants the answer to appear as it
@@ -111,8 +112,7 @@ first appears after the first page waits for the next first page.
 For administrators: who asked what, how it was answered and what it cost, for the last 30 days. Who may read it is
 `AUDIT_GROUP` in `infrastructure/stage/config.ts`: in prod, members of the `admin` group in the `data-portal-prod`
 pool, and anyone else gets `403 forbidden`; in beta, for now, `*`, any token the API accepts. It holds answered,
-not-covered and failed exchanges. Questions refused for the budget are failed exchanges with `errorCode`
-`over-budget`; requests refused as invalid are not kept.
+not-covered and failed exchanges; requests refused as invalid are not kept.
 
 | Endpoint                                    | Query                                                                                                                | Response                                                                                                                                                                                                          |
 | ------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -141,19 +141,18 @@ Authorization: Bearer eyJraWQiOi…
 
 ## Errors
 
-Every error has one shape, `{"error": {"code", "message", "retryAfter"?}}`, including those API Gateway returns
+Every error has one shape, `{"error": {"code", "message"}}`, including those API Gateway returns
 itself, such as for a missing token, a request WAF blocked, throttling or an unknown endpoint.
 
-| Status | `code`            | When                                                                                                                |
-| ------ | ----------------- | ------------------------------------------------------------------------------------------------------------------- |
-| 400    | `invalid-request` | the body or the query fails validation                                                                              |
-| 401    | `unauthorized`    | no token, an expired one, or one from a client that is not allowed                                                  |
-| 403    | `forbidden`       | WAF blocked the request, the conversation belongs to another caller, or the caller is not in the audit group        |
-| 404    | `not-found`       | no such document, conversation or endpoint                                                                          |
-| 429    | `over-budget`     | the caller's or the team's allowance for today is used; `Retry-After` gives the seconds until midnight in Melbourne |
-| 429    | `throttled`       | too many requests per second                                                                                        |
-| 500    | `internal`        | an unexpected error                                                                                                 |
-| 503    | `unavailable`     | Bedrock is throttling, the answer stopped early, or too many answers were starting at once                          |
+| Status | `code`            | When                                                                                                         |
+| ------ | ----------------- | ------------------------------------------------------------------------------------------------------------ |
+| 400    | `invalid-request` | the body or the query fails validation                                                                       |
+| 401    | `unauthorized`    | no token, an expired one, or one from a client that is not allowed                                           |
+| 403    | `forbidden`       | WAF blocked the request, the conversation belongs to another caller, or the caller is not in the audit group |
+| 404    | `not-found`       | no such document, conversation or endpoint                                                                   |
+| 429    | `throttled`       | too many requests per second                                                                                 |
+| 500    | `internal`        | an unexpected error                                                                                          |
+| 503    | `unavailable`     | Bedrock is throttling, the answer stopped early, or too many answers were starting at once                   |
 
 ## Limits
 

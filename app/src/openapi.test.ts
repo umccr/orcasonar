@@ -38,7 +38,6 @@ describe('OpenAPI contract', () => {
       'unauthorized',
       'forbidden',
       'not-found',
-      'over-budget',
       'throttled',
       'unavailable',
       'internal',

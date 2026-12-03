@@ -81,9 +81,9 @@ All six run outside a VPC. `NodejsFunction` bundles each to CommonJS for `node24
 
 - **Requests** are checked with a zod schema per body in `app.ts`; the first problem becomes `400 invalid-request`.
   The environment is parsed the same way, in `config/env.ts`.
-- **Errors** are thrown as `ApiError(status, code, message, retryAfter?)` from `lib/errors.ts`, in the shape
-  `{"error": {"code", "message", "retryAfter"?}}`. Anything else thrown is logged and becomes `500 internal`, or
-  `503 unavailable` when an answer fails.
+- **Errors** are thrown as `ApiError(status, code, message)` from `lib/errors.ts`, in the shape
+  `{"error": {"code", "message"}}`. Anything else thrown is logged and becomes `500 internal`, or `503 unavailable`
+  when an answer fails.
 - **The stream** is `meta`, `delta`…, `citations`, `done`; an `error` event ends it early. Errors are caught inside
   the stream's callback, not in `streamSSE`'s `onError`, after which Hono would also send the raw error message, with
   account IDs and ARNs, as a second `error` event.
@@ -111,24 +111,27 @@ All six run outside a VPC. `NodejsFunction` bundles each to CommonJS for `node24
 Alarms count `outcome` values through metric filters, and the runbook's query filters on them, so a renamed outcome
 silently stops its alarm.
 
-| `outcome`                                | Logged by                                  | Counted by                                         |
-| ---------------------------------------- | ------------------------------------------ | -------------------------------------------------- |
-| `answered`, `not-covered`                | the chat function, for each answer         |                                                    |
-| `stream-error`, `answer-error`           | the chat function, with the error's `code` | `AnswersFailedAlarm`, when `code` is `unavailable` |
-| `error`                                  | any API function: an unexpected error      | `AnswersFailedAlarm`, for the chat function's      |
-| `settle-error`, `write-error`            | the chat function, after an answer         | `WritesFailedAlarm`                                |
-| `audit-read`                             | the audit function, for each read          |                                                    |
-| `parameter-error`                        | the chat function, when SSM cannot be read |                                                    |
-| `over-budget`                            | the chat function, with `caller`, `limit`  | `TeamAllowanceSpentAlarm`, when `limit` is `team`  |
-| `token-refused`                          | the authorizer, with its `reason`          |                                                    |
-| `started`, `job-running`, `job-complete` | the ingest run function                    |                                                    |
-| `job-failed`                             | the ingest run function                    | `IngestJobsFailedAlarm`                            |
+| `outcome`                                | Logged by                                  | Counted by                                             |
+| ---------------------------------------- | ------------------------------------------ | ------------------------------------------------------ |
+| `answered`, `not-covered`                | the chat function, for each answer         |                                                        |
+| `stream-error`, `answer-error`           | the chat function, with the error's `code` | `AnswersFailedAlarm`, when `code` is `unavailable`     |
+| `error`                                  | any API function: an unexpected error      | `AnswersFailedAlarm`, for the chat function's          |
+| `settle-error`, `write-error`            | the chat function, after an answer         | `WritesFailedAlarm`                                    |
+| `audit-read`                             | the audit function, for each read          |                                                        |
+| `parameter-error`                        | the chat function, when SSM cannot be read |                                                        |
+| `over-limit`                             | the chat function, with `caller`, `limit`  | `MonthlyBudgetNearlySpentAlarm`, `CallerCapSpentAlarm` |
+| `token-refused`                          | the authorizer, with its `reason`          |                                                        |
+| `started`, `job-running`, `job-complete` | the ingest run function                    |                                                        |
+| `job-failed`                             | the ingest run function                    | `IngestJobsFailedAlarm`                                |
 
-`over-budget` names the `limit` that refused, `caller` or `team`, and the audit log keeps each refusal as a failed
-exchange with `errorCode` `over-budget`. `token-refused` names its `reason`: `expired`, `wrong-client`, `invalid`,
-`keys-unavailable` or `unexpected`. `job-complete` carries the job's counts, `documentsFailed` and `metadataMissing`
-among them. No alarm counts those two outcomes: the runbook's queries find them. Of the alarms, only
-`TeamAllowanceSpentAlarm` notifies anyone ([deploy.md](deploy.md#alerts)).
+`over-limit` is logged once a day for each caller and once a month for the month, by the first answer asked once spend
+has reached the `limit`: `caller`, the daily cap, or `month`, 95% of the month's budget. It carries `spentUsd` and
+`limitUsd`, and the answer goes ahead. `CallerCapSpentAlarm` counts it when `limit` is `caller`, and
+`MonthlyBudgetNearlySpentAlarm` when it is `month`.
+`token-refused` names its `reason`: `expired`, `wrong-client`, `invalid`, `keys-unavailable` or `unexpected`.
+`job-complete` carries the job's counts, `documentsFailed` and `metadataMissing` among them. No alarm counts those two
+outcomes: the runbook's queries find them. Of the alarms, only the two on `over-limit` notify anyone
+([deploy.md](deploy.md#alerts)).
 
 The query and audit functions' failures reach `ApiServerErrorsAlarm`, which counts the API's 5XX responses.
 
@@ -140,15 +143,14 @@ with the Sonar key. Items expire through `expiresAt`, in seconds since the epoch
 | Item                         | `pk`                 | `sk`                               | Expires                        |
 | ---------------------------- | -------------------- | ---------------------------------- | ------------------------------ |
 | a caller's spend today       | `spend`              | `caller#<sub>#<YYYY-MM-DD>`        | 40 days after its last change  |
-| the team's spend today       | `spend`              | `day#<YYYY-MM-DD>`                 | 40 days after its last change  |
 | the month's spend            | `spend`              | `month#<YYYY-MM>`                  | 400 days after its last change |
 | a conversation's turn        | `conversation#<c_…>` | `turn#<ISO time>`, with `owner`    | after 30 days                  |
 | an exchange in the audit log | `audit#<c_…>`        | `<ISO time>#<x_…>`, with `auditPk` | after 30 days                  |
 | the stale mark               | `ingest`             | `stale`, with `at` and `revision`  | never                          |
 | the job started for the mark | `ingest`             | `job`, with `jobId` and `revision` | never                          |
 
-- The three spend counters change together in one transaction, and a hold is conditional on the caller's and the
-  day's being under their limits.
+- The two spend counters change together in one transaction. A hold is never refused: a caller's or the month's
+  counter over its limit gets `overAt`, set only where it is not set yet, so that one answer logs `over-limit` for it.
 - Index `audit-by-time` (`auditPk`, always `exchange`, and `at`) lists audit entries by time. The audit routes filter
   as they read, so they read the whole window, which the budget keeps to about a hundred entries a day.
 - Index `audit-by-caller` (`callerId`, `at`) lists one caller's entries for their history. It projects only
@@ -177,7 +179,8 @@ change them there, not in a stack.
 | `ALLOWED_MODEL_IDS`          | the answer model and `au.anthropic.claude-haiku-4-5-20251001-v1:0` | the same                                                                   |
 | `MODEL_REGIONS`              | ap-southeast-2, ap-southeast-4                                     | the same                                                                   |
 | `MONTHLY_BUDGET_USD`         | 10                                                                 | 50                                                                         |
-| `CALLER_DAILY_USD`           | 0.40                                                               | 0.40                                                                       |
+| `MONTHLY_WARNING_SHARE`      | 0.95                                                               | 0.95                                                                       |
+| `CALLER_DAILY_USD`           | 1                                                                  | 1                                                                          |
 | `AUDIT_GROUP`                | `*`, every accepted token, for now                                 | `admin`                                                                    |
 | `ACCESS_LOGS`                | on                                                                 | on                                                                         |
 | `ALERT_EMAILS`               | none yet                                                           | none yet                                                                   |
@@ -236,10 +239,11 @@ or `pnpm exec vitest run src/services/budget.test.ts` in `app/`. `make dev` allo
 
 ## Tests
 
-- **The infrastructure tests** in `test/` build both stage stacks for beta and prod and assert on their templates:
-  only `/health`, the API docs and CORS preflight are open, every Lambda integration is behind the authorizer, the
-  chat role can call only the Australian profiles, the WAF body rules only count, and only the team's spent allowance
-  tells the alerts channel. `test/deployment-pipeline.test.ts` checks that nothing in the pipeline construct is named for OrcaBus.
+- **The infrastructure tests** in `test/` build both stage stacks for beta and prod and assert on their templates: only
+  `/health`, the API docs and CORS preflight are open, every Lambda integration is behind the authorizer, the chat role
+  can call only the Australian profiles, the WAF body rules only count, and only spend over a limit tells the
+  alerts channel, as it fires. `test/deployment-pipeline.test.ts` checks that nothing in the pipeline construct is named
+  for OrcaBus.
 - **cdk-nag** v3 runs as a validation plugin, so an unacknowledged finding fails synth. The accepted AwsSolutions
   rules are in `ACCEPTED_RULES` in `test/stage.test.ts`, each with its reason; `test/cdk-nag-helpers.ts` explains v3's
   acknowledgements.

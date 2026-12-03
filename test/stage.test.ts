@@ -583,7 +583,7 @@ describe('stateless stack', () => {
   });
 
   // A cost leaving its bounds is the only alert; the other alarms are state to look at in CloudWatch.
-  test("tells the alerts channel only when the team's allowance is spent, as it fires and as it clears", () => {
+  test('tells the alerts channel only when spend goes over a limit, as it fires and not as it clears', () => {
     const alarms = template.findResources('AWS::CloudWatch::Alarm') as Record<
       string,
       { Properties: { AlarmActions?: unknown[]; OKActions?: unknown[] } }
@@ -593,14 +593,16 @@ describe('stateless stack', () => {
       ([, { Properties: alarm }]) => alarm.AlarmActions ?? alarm.OKActions
     );
     expect(notifying.map(([id]) => id)).toEqual([
-      expect.stringMatching(/^TeamAllowanceSpentAlarm/),
+      expect.stringMatching(/^MonthlyBudgetNearlySpentAlarm/),
+      expect.stringMatching(/^CallerCapSpentAlarm/),
     ]);
-    const [[, { Properties: alarm }]] = notifying as [[string, (typeof alarms)[string]]];
-    // The account's hand-made topic, which AWS Chatbot posts to Slack; the stack never sets its policy.
-    expect(JSON.stringify(alarm.AlarmActions)).toMatch(
-      /:sns:ap-southeast-2:\d{12}:AwsChatBotTopic-alerts"/
-    );
-    expect(alarm.OKActions).toEqual(alarm.AlarmActions);
+    for (const [, { Properties: alarm }] of notifying) {
+      // The account's hand-made topic, which AWS Chatbot posts to Slack; the stack never sets its policy.
+      expect(JSON.stringify(alarm.AlarmActions)).toMatch(
+        /:sns:ap-southeast-2:\d{12}:AwsChatBotTopic-alerts"/
+      );
+      expect(alarm.OKActions).toBeUndefined();
+    }
   });
 
   test("keeps the budget's notices on their own topic, which only AWS Budgets may publish to", () => {
@@ -660,24 +662,43 @@ describe('stateless stack', () => {
     });
   });
 
-  test("alarms when the team's allowance is spent for the day, not when one reader's is", () => {
-    template.hasResourceProperties('AWS::Logs::MetricFilter', {
-      LogGroupName: { Ref: Match.stringLikeRegexp('^ChatFunctionLogGroup') },
-      FilterPattern: '{ ($.outcome = "over-budget") && ($.limit = "team") }',
-      MetricTransformations: [
-        Match.objectLike({
-          MetricNamespace: 'OrcaSonar',
-          MetricName: 'TeamAllowanceSpent',
-          MetricValue: '1',
-        }),
-      ],
+  test("alarms apart when the month's spend reaches 95% of the budget and when a caller's goes over the cap", () => {
+    for (const [limit, metric] of [
+      ['month', 'MonthlyBudgetNearlySpent'],
+      ['caller', 'CallerCapSpent'],
+    ]) {
+      template.hasResourceProperties('AWS::Logs::MetricFilter', {
+        LogGroupName: { Ref: Match.stringLikeRegexp('^ChatFunctionLogGroup') },
+        FilterPattern: `{ ($.outcome = "over-limit") && ($.limit = "${limit}") }`,
+        MetricTransformations: [
+          Match.objectLike({ MetricNamespace: 'OrcaSonar', MetricName: metric, MetricValue: '1' }),
+        ],
+      });
+      template.hasResourceProperties('AWS::CloudWatch::Alarm', {
+        Namespace: 'OrcaSonar',
+        MetricName: metric,
+        Statistic: 'Sum',
+        Threshold: 1,
+        Period: 300,
+      });
+    }
+    // The amounts the Slack post names, and the chat function warns at.
+    template.hasResourceProperties('AWS::CloudWatch::Alarm', {
+      MetricName: 'MonthlyBudgetNearlySpent',
+      AlarmDescription: Match.stringLikeRegexp('reached 95% of its \\$50 budget'),
     });
     template.hasResourceProperties('AWS::CloudWatch::Alarm', {
-      Namespace: 'OrcaSonar',
-      MetricName: 'TeamAllowanceSpent',
-      Statistic: 'Sum',
-      Threshold: 1,
-      Period: 3600,
+      MetricName: 'CallerCapSpent',
+      AlarmDescription: Match.stringLikeRegexp('the \\$1 daily cap'),
+    });
+    template.hasResourceProperties('AWS::Lambda::Function', {
+      Environment: {
+        Variables: Match.objectLike({
+          MONTHLY_BUDGET_USD: '50',
+          MONTHLY_WARNING_SHARE: '0.95',
+          CALLER_DAILY_USD: '1',
+        }),
+      },
     });
   });
 

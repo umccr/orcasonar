@@ -48,7 +48,7 @@ export interface ChatRequest {
   /** True when the conversation was started by an earlier request and has history to load. */
   readonly continuing: boolean;
   readonly exchangeId: string;
-  /** The allowance held for this answer (`Budget.reserve`), which answering it settles. */
+  /** The spend held for this answer (`Budget.reserve`), which answering it settles. */
   readonly hold: Hold;
 }
 
@@ -69,7 +69,7 @@ export interface ChatResult {
 }
 
 /**
- * Answer one question, emitting events as they happen. The caller has already reserved allowance for it.
+ * Answer one question, emitting events as they happen. The caller has already held spend for it.
  *
  * Accounting comes first once the answer is written: the cost is priced from the tokens Bedrock reports and replaces
  * the hold before the turn and the exchange are saved. Saving them cannot fail the answer, which the reader already

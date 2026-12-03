@@ -34,9 +34,9 @@ The full picture is in `docs/`. Read the page that covers the area before changi
 3. **Answers come from the documentation, with sources.** No passages means no model call: the answer says the
    documentation does not cover the question.
 4. **The budget counts dollars, not questions.** $50 a month in prod, $10 in beta. The chat function holds $0.10
-   before an answer and settles it at the real cost. A daily team allowance, a $0.40 daily cap per caller and
-   per-request limits keep any answer under about 8 cents; AWS Budgets is the backstop. Search keeps working when the
-   allowance is spent.
+   before an answer and settles it at the real cost. A $1 daily cap per caller, and 95% of the month's budget, warn the
+   team on Slack when spend goes over them, and never refuse an answer; per-request limits keep any answer under about
+   8 cents. AWS Budgets is the only hard stop. Search keeps working when it stops answers.
 5. **Questions are kept 30 days, and never logged.** Logs hold the caller's Cognito `sub` and the `outcome`, never the
    question, the answer or the email. The audit log (with email) is readable only by the audit group.
 6. **The data outlives the API.** The stateful stack holds the key, buckets, table, knowledge base and guardrail. The
@@ -71,6 +71,6 @@ Use these terms consistently in code, tests and docs.
 | conversation, turn  | exchanges that follow one another, `c_` + 32 hex characters; the last six turns go to the model |
 | Ask, Search, Plan   | Ask answers with Claude; Search returns passages only; Plan is a later mode                     |
 | hold, settle        | the $0.10 held before an answer, and replacing it with what the answer cost                     |
-| allowance, cap      | the team's spend allowed today, and one caller's ($0.40)                                        |
+| cap                 | one caller's expected spend in a day ($1); going over warns, and refuses nothing                |
 | stale mark          | the table item saying documents changed since the index was last updated                        |
 | stateful, stateless | the two stacks in each stage: the data, and everything else                                     |
