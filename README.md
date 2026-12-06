@@ -82,6 +82,6 @@ curl -N -H 'Accept: text/event-stream' -H 'Content-Type: application/json' \
 
 `docs/` is published at <https://docs.umccr.org/orcasonar/> for UMCCR staff, and its pages are in the knowledge base
 the chat panel answers from. docs.umccr.org's own pipeline publishes each push to `main` that changes `docs/` or
-`mkdocs.yml`; a failed build leaves the site as it was. [project.md](docs/project.md) is the front page, and a link
-from `docs/` to a file outside it opens the file on GitHub. To preview, install the docs toolkit
-([onboarding](https://docs.umccr.org/platform/onboarding/#2-add-the-configuration)) and run `umccr-docs serve`.
+`docs-site.yml`, its settings; a failed build leaves the site as it was. [project.md](docs/project.md) is the front
+page, and a link from `docs/` to a file outside it opens the file on GitHub. To preview, install the docs toolkit
+([onboarding](https://docs.umccr.org/platform/onboarding/#2-add-the-settings)) and run its `serve` here.
