@@ -1,6 +1,6 @@
 /*
- * A self-mutating CDK pipeline in the toolchain account that deploys one stack to the beta and prod accounts, prod
- * after a manual approval.
+ * A self-mutating CDK pipeline in the toolchain account that deploys one stack to the dev and prod stages, prod after
+ * a manual approval.
  *
  * Adapted from `DeploymentStackPipeline` in OrcaBus's platform-cdk-constructs
  * (https://github.com/OrcaBus/platform-cdk-constructs, packages/deployment-stack-pipeline/pipeline.ts), which fixes
@@ -10,7 +10,9 @@
  * of the OrcaBus shared one; the trigger uses CDK's trigger API, which checks CodePipeline's limits as the pipeline is
  * built; and the drift check, cache and asset-stripping options are left out.
  *
- * umccr/docs-platform and umccr/orcasonar hold the same copy of this file; keep them in step.
+ * umccr/docs-platform holds an earlier copy of this file, from before OrcaSonar moved to one account for both of its
+ * stages, which renamed beta to dev and gave each stage's stack its own name. docs.ccgcm.dev, which replaces
+ * docs-platform's sites, does not use docs-platform's pipeline, so the two copies no longer need to stay in step.
  *
  * The original is distributed under this licence:
  *
@@ -62,12 +64,12 @@ import {
 import { Construct } from 'constructs';
 
 /** The stages a pipeline deploys to, in order. Prod starts with an approval. */
-export const DEPLOYMENT_STAGES = ['beta', 'prod'] as const;
+export const DEPLOYMENT_STAGES = ['dev', 'prod'] as const;
 export type DeploymentStage = (typeof DEPLOYMENT_STAGES)[number];
 
 /** Each stage's ID: the name of its stage in the pipeline, and its part of the stack's construct path. */
 export const DEPLOYMENT_STAGE_IDS: Record<DeploymentStage, string> = {
-  beta: 'Beta',
+  dev: 'Dev',
   prod: 'Prod',
 };
 
@@ -142,8 +144,8 @@ export interface DeploymentPipelineProps<P extends StackProps> {
   readonly stack: StackClass<P>;
   /** The stack's construct ID in each stage, such as `DocsHostingStack`; also its `umccr-org:Service` tag. */
   readonly stackId: string;
-  /** The stack's CloudFormation name, the same in every stage: each stage is its own account. */
-  readonly stackName: string;
+  /** The stack's CloudFormation name in each stage: different names, where stages share an account. */
+  readonly stackNames: Record<DeploymentStage, string>;
   /** Each stage's stack props, apart from `env`, `stackName` and `tags`, which the pipeline sets. */
   readonly stackProps: Record<DeploymentStage, Omit<P, PipelineStackProps>>;
   /** Each stage's account and region. */
@@ -173,7 +175,7 @@ export interface DeploymentPipelineProps<P extends StackProps> {
 }
 
 /**
- * A self-mutating pipeline that deploys {@link DeploymentPipelineProps.stack} to beta, then, after the `PromoteToProd`
+ * A self-mutating pipeline that deploys {@link DeploymentPipelineProps.stack} to dev, then, after the `PromoteToProd`
  * approval, prod. Tests run in parallel before synth; failed runs post to the alerts Slack channel.
  *
  * Needs, in the toolchain account, the SSM parameters `codestar_github_arn` and `/chatbot_arn/slack/alerts-build`;
@@ -262,10 +264,10 @@ export class DeploymentPipeline<P extends StackProps> extends Construct {
       stacks[stageName] = new props.stack(stage, props.stackId, {
         ...props.stackProps[stageName],
         env,
-        stackName: props.stackName,
+        stackName: props.stackNames[stageName],
         tags,
       } as unknown as P);
-      // The approval is prod's first action, so a timed-out approval fails prod rather than beta.
+      // The approval is prod's first action, so a timed-out approval fails prod rather than dev.
       cdkPipeline.addStage(
         stage,
         stageName === 'prod'

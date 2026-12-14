@@ -1,34 +1,64 @@
 import { RemovalPolicy } from 'aws-cdk-lib';
 import { RetentionDays } from 'aws-cdk-lib/aws-logs';
-import {
-  LOCALHOST_CLIENT_ID_PARAMETER,
-  ORCAUI_CLIENT_ID_PARAMETER,
-  ORCAUI_ORIGINS,
-} from '../shared/platform';
-import { DOCS_APP_CLIENT_ID_PARAMETER } from './constants';
+import { platformParameters } from '../shared/platform';
+import type { DeploymentStage } from '../toolchain/deployment-pipeline';
 import { OrcaSonarStatefulStackProps } from './stateful-stack';
 import { OrcaSonarStatelessStackProps } from './stateless-stack';
 
-/** The stages OrcaSonar runs in: dev (beta) and prod. The stg account has none. */
-export type OrcaSonarStage = 'BETA' | 'PROD';
+/**
+ * The stages OrcaSonar runs in, both in `umccr-intelligence-prod`: dev at `orcasonar.ccgcm.dev`, and prod at
+ * `orcasonar.ccgcm.org`.
+ */
+export type OrcaSonarStage = 'DEV' | 'PROD';
 
-const STAGE_SLUG: Record<OrcaSonarStage, string> = { BETA: 'beta', PROD: 'prod' };
+/** Each stage's slug, in its stack names, SSM parameters, key alias, metric namespace and `/health`. */
+export const STAGE_SLUG: Record<OrcaSonarStage, DeploymentStage> = { DEV: 'dev', PROD: 'prod' };
 
-/** The docs hosts whose chat panel calls the API. Keep in step with `DOCS_DOMAIN_NAMES` in umccr/docs-platform. */
+/**
+ * The stages deployed today. Prod is configured, but waits for `orcasonar.ccgcm.org`'s DNS zone and the
+ * `ccgcm-auth-prod` pool; adding it here is what creates its stacks in the `stage` deploy mode.
+ */
+export const DEPLOYED_STAGES: readonly OrcaSonarStage[] = ['DEV'];
+
+/** The stage stacks' construct IDs, the same deployed by hand (`Dev/<ID>`) and by the pipelines. */
+export const STATEFUL_STACK_ID = 'OrcaSonarStatefulStack';
+export const STATELESS_STACK_ID = 'OrcaSonarStatelessStack';
+
+/**
+ * A stage stack's CloudFormation name, such as `dev-OrcaSonarStatefulStack`: both stages share one account, so the
+ * names carry the stage. Fixed once deployed: renaming the stateful stack creates a new, empty knowledge base and new
+ * buckets.
+ */
+export const stageStackName = (stage: OrcaSonarStage, stackId: string): string =>
+  `${STAGE_SLUG[stage]}-${stackId}`;
+
+/**
+ * The docs hosts whose chat panel calls the API. Keep in step with `SONAR_API_URLS` in umccr/frontend-unimelb's
+ * `lib/docs/infra/config.ts`, which names this API for each docs stage.
+ */
 export const DOCS_ORIGINS: Record<OrcaSonarStage, string[]> = {
-  BETA: ['https://docs.dev.umccr.org'],
-  PROD: ['https://docs.umccr.org', 'https://docs.prod.umccr.org'],
+  DEV: ['https://docs.ccgcm.dev'],
+  PROD: ['https://docs.ccgcm.org'],
 };
 
 /**
- * The Cognito app clients whose ID tokens the authorizer accepts, by the SSM parameters that hold their IDs: the docs
- * chat panel and OrcaUI, and in beta the localhost client, for portal apps such as the OrcaSonar Console run on a
- * developer's machine against dev. Each caller is added by name rather than taking OrcaBus's whole list, which also
- * holds the token service's client for machines. Machine callers wait for caps of their own.
+ * The portal's hosts, where the OrcaSonar Console runs. A portal app run on a developer's machine calls the API
+ * through its dev server's proxy, so it needs no origin here.
  */
-export const ALLOWED_CLIENT_ID_PARAMETERS: Record<OrcaSonarStage, string[]> = {
-  BETA: [DOCS_APP_CLIENT_ID_PARAMETER, ORCAUI_CLIENT_ID_PARAMETER, LOCALHOST_CLIENT_ID_PARAMETER],
-  PROD: [DOCS_APP_CLIENT_ID_PARAMETER, ORCAUI_CLIENT_ID_PARAMETER],
+export const PORTAL_ORIGINS: Record<OrcaSonarStage, string[]> = {
+  DEV: ['https://portal.ccgcm.dev'],
+  PROD: ['https://portal.ccgcm.org'],
+};
+
+/**
+ * The app clients whose ID tokens the authorizer accepts, by their names under `/orcasonar/<stage>/cognito/client_ids/`
+ * (`../shared/platform.ts`): the docs site's chat panel (`ccgcm-docs-<stage>`) and the portal's apps
+ * (`ccgcm-portal-<stage>`, whose dev client also serves apps run on `localhost:3000`). Machine callers wait for caps of
+ * their own.
+ */
+export const ALLOWED_CLIENTS: Record<OrcaSonarStage, string[]> = {
+  DEV: ['docs', 'portal'],
+  PROD: ['docs', 'portal'],
 };
 
 /**
@@ -40,39 +70,50 @@ export const ALLOWED_MODEL_IDS = [ANSWER_MODEL_ID, 'au.anthropic.claude-haiku-4-
 export const MODEL_REGIONS = ['ap-southeast-2', 'ap-southeast-4'];
 
 /**
- * $50 a month in prod; dev is for testing and gets less. The team is warned on Slack once the month's spend reaches
- * `MONTHLY_WARNING_SHARE` of it, and the AWS Budgets backstop stops answers once it is all spent.
+ * $50 a month in prod; dev is for testing and gets less. The team is warned once the month's spend reaches
+ * `MONTHLY_WARNING_SHARE` of it, and the AWS Budgets backstop stops answers once it is all spent. The backstop counts
+ * the whole account's Bedrock spend, which both stages share: separate the stages' budgets before prod deploys.
  */
-const MONTHLY_BUDGET_USD: Record<OrcaSonarStage, number> = { BETA: 10, PROD: 50 };
+const MONTHLY_BUDGET_USD: Record<OrcaSonarStage, number> = { DEV: 10, PROD: 50 };
 const MONTHLY_WARNING_SHARE = 0.95;
 
 /**
  * What one reader is expected to spend in a day, about 50 answers. Use varies by reader and by day, so going over it
- * only warns the team on Slack; it never stops the reader.
+ * only warns the team; it never stops the reader.
  */
 const CALLER_DAILY_USD = 1;
 
 /**
- * API Gateway access logs need the account's API Gateway CloudWatch role, which another stack sets: dev has it
- * (2026-10-12), and prod (2026-10-21). Without the role, the deploy fails, so check a new account with
- * `aws apigateway get-account --query cloudwatchRoleArn` before turning them on there.
+ * API Gateway access logs need the account's API Gateway CloudWatch role, which umccr/infrastructure-unimelb's
+ * `umccr-intelligence/apigateway-account` unit sets. Without the role, the deploy fails, so check with
+ * `aws apigateway get-account --query cloudwatchRoleArn` before the first deploy.
  */
-const ACCESS_LOGS: Record<OrcaSonarStage, boolean> = { BETA: true, PROD: true };
+const ACCESS_LOGS: Record<OrcaSonarStage, boolean> = { DEV: true, PROD: true };
 
 /**
  * Who hears the AWS Budgets backstop's notices by email (the stateless stack's `BudgetTopicArn` output): a team address
  * rather than a person's, since this file is in the repository. Each address confirms its subscription once. For Slack
- * instead, add that topic to the account's AWS Chatbot channel; see docs/deploy.md.
+ * instead, add that topic to the stage's AWS Chatbot channel configuration; see docs/deploy.md.
  */
-const ALERT_EMAILS: Record<OrcaSonarStage, string[]> = { BETA: [], PROD: [] };
+const ALERT_EMAILS: Record<OrcaSonarStage, string[]> = { DEV: [], PROD: [] };
 
 /**
- * Who may read the audit log, everyone's questions with their emails: the data-portal Cognito group whose members may,
- * or `*` for every reader with a token the authorizer accepts. Beta is open for now, while the audit log is tried out
- * with the same tokens as chat and search; prod is for the portal's administrators. A group of OrcaSonar's own can
- * replace `admin` here, with no change to the code.
+ * The SNS topic that AWS Chatbot posts to the stage's alerts Slack channel (`alert-dev`, `alert-prod`): the spend
+ * alarms publish to it, as they fire. umccr/infrastructure-unimelb's `umccr-intelligence/alerts` unit will create the
+ * topics, as `AwsChatBotTopic-alert-<stage>`; until a stage names one here, its alarms notify no one.
  */
-const AUDIT_GROUP: Record<OrcaSonarStage, string> = { BETA: '*', PROD: 'admin' };
+const ALERTS_TOPIC_NAMES: Record<OrcaSonarStage, string | undefined> = {
+  DEV: undefined,
+  PROD: undefined,
+};
+
+/**
+ * Who may read the audit log, everyone's questions with their emails: the Cognito groups whose members may, which the
+ * pool's pre-token Lambda sets from umccr/infrastructure-unimelb's `auth-master-users-and-groups.hcl`, or `*` for
+ * every reader with a token the authorizer accepts. Dev is for the platform's administrators and developers for now;
+ * prod for its administrators.
+ */
+const AUDIT_GROUPS: Record<OrcaSonarStage, string[]> = { DEV: ['admin', 'devs'], PROD: ['admin'] };
 
 export const getOrcaSonarStatefulStackProps = (
   stage: OrcaSonarStage
@@ -91,8 +132,10 @@ export const getOrcaSonarStatelessStackProps = (
   stage: OrcaSonarStage
 ): OrcaSonarStatelessStackProps => ({
   stageSlug: STAGE_SLUG[stage],
-  corsAllowOrigins: [...DOCS_ORIGINS[stage], ...ORCAUI_ORIGINS[stage]],
-  allowedClientIdParameters: ALLOWED_CLIENT_ID_PARAMETERS[stage],
+  corsAllowOrigins: [...DOCS_ORIGINS[stage], ...PORTAL_ORIGINS[stage]],
+  allowedClientIdParameters: ALLOWED_CLIENTS[stage].map(
+    platformParameters(STAGE_SLUG[stage]).clientId
+  ),
   answerModelId: ANSWER_MODEL_ID,
   allowedModelIds: ALLOWED_MODEL_IDS,
   modelRegions: MODEL_REGIONS,
@@ -104,5 +147,6 @@ export const getOrcaSonarStatelessStackProps = (
   accessLogs: ACCESS_LOGS[stage],
   logRetention: stage === 'PROD' ? RetentionDays.THREE_MONTHS : RetentionDays.ONE_MONTH,
   alertEmails: ALERT_EMAILS[stage],
-  auditGroup: AUDIT_GROUP[stage],
+  alertsTopicName: ALERTS_TOPIC_NAMES[stage],
+  auditGroups: AUDIT_GROUPS[stage],
 });

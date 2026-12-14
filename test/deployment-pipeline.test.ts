@@ -1,4 +1,4 @@
-// The same tests as umccr/docs-platform's test/deployment-pipeline.test.ts; keep them in step with the construct.
+// umccr/docs-platform holds an earlier copy of these tests and the construct, from before dev and per-stage stack names.
 import { App, CfnOutput, CfnWaitConditionHandle, Stack, StackProps } from 'aws-cdk-lib';
 import { Template } from 'aws-cdk-lib/assertions';
 import type { Construct } from 'constructs';
@@ -41,9 +41,9 @@ const build = (overrides: Partial<DeploymentPipelineProps<SampleStackProps>> = {
     excludedFilePaths: ['**/*.md'],
     stack: SampleStack,
     stackId: 'SampleStack',
-    stackName: 'UMCCR-SampleStack',
+    stackNames: { dev: 'dev-SampleStack', prod: 'prod-SampleStack' },
     stackProps: {
-      beta: { greeting: 'beta' },
+      dev: { greeting: 'dev' },
       prod: { greeting: 'prod' },
     },
     environments: ENVIRONMENTS,
@@ -68,10 +68,10 @@ describe('DeploymentPipeline', () => {
   const pipeline = pipelineOf(template);
 
   test.each(DEPLOYMENT_STAGES)(
-    'deploys the stack to %s under one name, with its props and tags',
+    "deploys the stack to %s under that stage's name, with its props and tags",
     (stage) => {
       const stack = deployment.stacks[stage];
-      expect(stack.stackName).toBe('UMCCR-SampleStack');
+      expect(stack.stackName).toBe(`${stage}-SampleStack`);
       expect(stack.account).toBe(ENVIRONMENTS[stage].account);
       Template.fromStack(stack).hasOutput('Greeting', { Value: stage });
       expect(stack.tags.tagValues()).toEqual({
@@ -83,13 +83,13 @@ describe('DeploymentPipeline', () => {
     }
   );
 
-  test('deploys beta, then prod, which starts with PromoteToProd', () => {
+  test('deploys dev, then prod, which starts with PromoteToProd', () => {
     expect(pipeline.Name).toBe('UMCCR-Sample');
     expect(pipeline.Stages.map((stage) => stage.Name)).toEqual([
       'Source',
       'Build',
       'UpdatePipeline',
-      'Beta',
+      'Dev',
       'Prod',
     ]);
     const prod = pipeline.Stages.find((stage) => stage.Name === 'Prod')!.Actions;
@@ -98,8 +98,8 @@ describe('DeploymentPipeline', () => {
     for (const action of prod.filter((candidate) => candidate !== approval)) {
       expect(action.RunOrder!).toBeGreaterThan(approval.RunOrder!);
     }
-    const beta = pipeline.Stages.find((stage) => stage.Name === 'Beta')!.Actions;
-    expect(beta.map((action) => action.Name)).not.toContain(PROMOTE_TO_PROD);
+    const dev = pipeline.Stages.find((stage) => stage.Name === 'Dev')!.Actions;
+    expect(dev.map((action) => action.Name)).not.toContain(PROMOTE_TO_PROD);
   });
 
   test('runs the tests before synth', () => {
@@ -168,7 +168,7 @@ describe('DeploymentPipeline options', () => {
 
   test('builds another branch, and links the source tag to it', () => {
     const { deployment } = build({ branch: 'release' });
-    expect(deployment.stacks.beta.tags.tagValues()['umccr-org:Source']).toBe(
+    expect(deployment.stacks.dev.tags.tagValues()['umccr-org:Source']).toBe(
       'https://github.com/umccr/sample/tree/release'
     );
   });

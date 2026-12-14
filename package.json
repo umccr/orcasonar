@@ -17,6 +17,7 @@
     "cdk": "cdk",
     "cdk-stateless": "cdk -c deployMode=stateless",
     "cdk-stateful": "cdk -c deployMode=stateful",
+    "cdk-stage": "cdk -c deployMode=stage",
     "prettier": "prettier --check --ignore-unknown .",
     "prettier-fix": "prettier --write --ignore-unknown .",
     "lint": "eslint .",
@@ -41,6 +42,7 @@
   },
   "dependencies": {
     "aws-cdk-lib": "^2.269.0",
+    "cdk-cross-account-route53": "1.1.0",
     "constructs": "^10.8.0",
     "yaml": "^2.9.1"
   }

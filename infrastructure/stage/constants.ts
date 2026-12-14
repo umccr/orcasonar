@@ -3,45 +3,49 @@ import * as path from 'path';
 export const REPO_ROOT = path.join(__dirname, '..', '..');
 export const APP_ROOT = path.join(REPO_ROOT, 'app');
 
-/** The API's custom domain is `sonar.<stage zone>`: `sonar.dev.umccr.org`, `sonar.stg.umccr.org`, `sonar.prod.umccr.org`. */
-export const API_DOMAIN_PREFIX = 'sonar';
+/** This repository, which the pipelines build and the stacks' `umccr-org:Source` tag names. */
+export const REPOSITORY = 'umccr/orcasonar';
 
 /** Every API path lives under this base path, so `/api/v2` can sit beside it later. */
 export const API_BASE_PATH = 'api/v1';
 
-/** Where the docs platform writes documents in the ingest bucket: `docs/<slug>/<path>.md` and their metadata files. */
+/**
+ * Where documents go in the ingest bucket: `docs/<slug>/<path>.md`, each with `<path>.md.metadata.json` beside it, as
+ * docs-toolkit's `export-kb` writes them. `make ingest-dev` uploads them.
+ */
 export const DOCS_PREFIX = 'docs/';
 
 /**
- * The docs platform's publish role in each stage account (`umccr/docs-platform`, `infrastructure/config.ts`). The
- * ingest bucket and the key grant it access by name. Policies match it with an `aws:PrincipalArn` condition on the
- * account principal, so this stack deploys whether or not the role exists yet.
+ * SSM parameters OrcaSonar writes in a stage, under `/orcasonar/<stage>/` beside the platform's
+ * (`../shared/platform.ts`). The stateful stack writes all but `apiUrl`, which the stateless stack writes; the
+ * stateless stack reads the rest, and `make ingest-dev` reads the ingest bucket's name and the knowledge base's IDs.
  */
-export const DOCS_PUBLISHER_ROLE_PATH = '/docs/';
-export const DOCS_PUBLISHER_ROLE_NAME = 'docs-publisher';
+export const ssmParameters = (stageSlug: string) => {
+  const prefix = `/orcasonar/${stageSlug}`;
+  return {
+    ingestBucketName: `${prefix}/ingest-bucket-name`,
+    apiUrl: `${prefix}/api-url`,
+    keyArn: `${prefix}/key-arn`,
+    tableName: `${prefix}/table-name`,
+    recordsBucketName: `${prefix}/records-bucket-name`,
+    knowledgeBaseId: `${prefix}/knowledge-base-id`,
+    dataSourceId: `${prefix}/data-source-id`,
+    guardrailId: `${prefix}/guardrail-id`,
+    guardrailVersion: `${prefix}/guardrail-version`,
+  };
+};
 
-/** SSM parameters OrcaSonar writes. The first two are read by the docs platform; the rest by the stateless stack. */
-export const SSM_PARAMETERS = {
-  ingestBucketName: '/orcasonar/ingest-bucket-name',
-  apiUrl: '/orcasonar/api-url',
-  keyArn: '/orcasonar/key-arn',
-  tableName: '/orcasonar/table-name',
-  recordsBucketName: '/orcasonar/records-bucket-name',
-  knowledgeBaseId: '/orcasonar/knowledge-base-id',
-  dataSourceId: '/orcasonar/data-source-id',
-  guardrailId: '/orcasonar/guardrail-id',
-  guardrailVersion: '/orcasonar/guardrail-version',
-} as const;
+export type OrcaSonarParameters = ReturnType<typeof ssmParameters>;
+
+/** The Sonar key's alias in a stage, such as `alias/orcasonar-dev`: both stages share an account. */
+export const keyAlias = (stageSlug: string): string => `alias/orcasonar-${stageSlug}`;
 
 /**
- * The account's SNS topic that AWS Chatbot posts to the alerts Slack channel: `alerts-dev` in dev, `alerts-prod` in
- * prod. It was made by hand and is shared with OrcaBus, so the stack only names it as an alarm action and never sets
- * its policy: the default one lets the account's alarms publish.
+ * The namespace of the metrics the stateless stack counts from the functions' logs, such as `OrcaSonar/dev`. The
+ * metric filters publish without dimensions, so two stages in one namespace would add into the same metrics, and each
+ * stage's alarms would fire on the other's failures.
  */
-export const ALERTS_CHANNEL_TOPIC_NAME = 'AwsChatBotTopic-alerts';
-
-/** The docs platform's public Cognito client, written by `umccr/infrastructure` `cognito_aai/app_docs.tf`. */
-export const DOCS_APP_CLIENT_ID_PARAMETER = '/cognito/docs-app/app-client-id';
+export const metricNamespace = (stageSlug: string): string => `OrcaSonar/${stageSlug}`;
 
 /**
  * The Sonar table's index of the audit log by time: `auditPk`, the same on every audit item, and `at`. Keep in step

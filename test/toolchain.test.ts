@@ -1,7 +1,8 @@
 import { App, Stack } from 'aws-cdk-lib';
 import { Template } from 'aws-cdk-lib/assertions';
 import type { Construct } from 'constructs';
-import { STAGE_ENVIRONMENTS, TOOLCHAIN_ENVIRONMENT } from '../infrastructure/environments';
+import { TOOLCHAIN_ENVIRONMENT } from '../infrastructure/environments';
+import { ACCOUNTS } from '../infrastructure/shared/platform';
 import { OrcaSonarStatefulStack } from '../infrastructure/stage/stateful-stack';
 import { OrcaSonarStatelessStack } from '../infrastructure/stage/stateless-stack';
 import { StatefulStack } from '../infrastructure/toolchain/stateful-stack';
@@ -43,16 +44,16 @@ describe.each([
     StatefulStack,
     'UMCCR-OrcaSonarStateful',
     OrcaSonarStatefulStack,
-    'UMCCR-OrcaSonarStatefulStack',
+    'OrcaSonarStatefulStack',
   ],
   [
     'stateless',
     StatelessStack,
     'UMCCR-OrcaSonarStateless',
     OrcaSonarStatelessStack,
-    'UMCCR-OrcaSonarStatelessStack',
+    'OrcaSonarStatelessStack',
   ],
-])('%s pipeline', (_mode, Toolchain, pipelineName, StageStack, stackName) => {
+])('%s pipeline', (_mode, Toolchain, pipelineName, StageStack, stackId) => {
   const app = new App();
   const stack = new Toolchain(app, `Test${pipelineName}`, { env: TOOLCHAIN_ENVIRONMENT });
 
@@ -64,21 +65,21 @@ describe.each([
     });
   });
 
-  test('deploys beta, then prod', () => {
+  test('deploys dev, then prod', () => {
     const stages = pipelineOf(stack, pipelineName).Stages.map((stage) => stage.Name);
-    expect(stages).toEqual(['Source', 'Build', 'UpdatePipeline', 'Beta', 'Prod']);
+    expect(stages).toEqual(['Source', 'Build', 'UpdatePipeline', 'Dev', 'Prod']);
   });
 
-  // OrcaSonar is UMCCR's: the same stack name in every stage account, tagged as OrcaSonar.
-  test(`deploys ${stackName} to every stage account, tagged as OrcaSonar`, () => {
+  // Both stages share umccr-intelligence-prod, so each stage's stack has its own name: the one `pnpm cdk-stage`
+  // deploys by hand, which the pipeline then takes over.
+  test(`deploys ${stackId} to the intelligence account, under each stage's name, tagged as OrcaSonar`, () => {
     const calls = jest.mocked(StageStack).mock.calls;
-    expect(calls.map(([, , props]) => props.env?.account).sort()).toEqual(
-      Object.values(STAGE_ENVIRONMENTS)
-        .map((environment) => environment.account)
-        .sort()
-    );
+    expect(calls.map(([, , props]) => props.stackName).sort()).toEqual([
+      `dev-${stackId}`,
+      `prod-${stackId}`,
+    ]);
     for (const [, , props] of calls) {
-      expect(props.stackName).toBe(stackName);
+      expect(props.env?.account).toBe(ACCOUNTS.intelligence.account);
       expect(props.tags).toMatchObject({
         'umccr-org:Product': 'OrcaSonar',
         'umccr-org:Source': 'https://github.com/umccr/orcasonar',

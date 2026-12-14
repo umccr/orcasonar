@@ -1,5 +1,15 @@
 import * as path from 'path';
-import { Aws, CfnOutput, Duration, Fn, RemovalPolicy, Stack, StackProps } from 'aws-cdk-lib';
+import {
+  Arn,
+  ArnFormat,
+  Aws,
+  CfnOutput,
+  Duration,
+  Fn,
+  RemovalPolicy,
+  Stack,
+  StackProps,
+} from 'aws-cdk-lib';
 import {
   AccessLogFormat,
   AuthorizationType,
@@ -43,32 +53,25 @@ import {
   MetricFilter,
   RetentionDays,
 } from 'aws-cdk-lib/aws-logs';
-import { ARecord, HostedZone, RecordTarget } from 'aws-cdk-lib/aws-route53';
-import { ApiGatewayDomain } from 'aws-cdk-lib/aws-route53-targets';
 import { Bucket } from 'aws-cdk-lib/aws-s3';
 import { ITopic, Topic } from 'aws-cdk-lib/aws-sns';
 import { EmailSubscription } from 'aws-cdk-lib/aws-sns-subscriptions';
 import { StringParameter } from 'aws-cdk-lib/aws-ssm';
 import { CfnWebACL, CfnWebACLAssociation } from 'aws-cdk-lib/aws-wafv2';
+import { CrossAccountRoute53RecordSet } from 'cdk-cross-account-route53';
 import { Construct } from 'constructs';
 import { addGitCommitIdOutput, resolveGitCommitId } from '../shared/git-commit';
-import {
-  CERTIFICATE_ARN_PARAMETER,
-  HOSTED_ZONE_ID_PARAMETER,
-  HOSTED_ZONE_NAME_PARAMETER,
-  USER_POOL_ID_PARAMETER,
-} from '../shared/platform';
+import { platformParameters } from '../shared/platform';
 import { openApiDocument, SCHEMA_PATH, swaggerUiPage } from './api-docs';
 import {
-  ALERTS_CHANNEL_TOPIC_NAME,
   API_BASE_PATH,
-  API_DOMAIN_PREFIX,
   APP_ROOT,
   AUDIT_CALLER_INDEX,
   AUDIT_INDEX,
   DOCS_PREFIX,
+  metricNamespace,
   REPO_ROOT,
-  SSM_PARAMETERS,
+  ssmParameters,
 } from './constants';
 
 export interface OrcaSonarBudget {
@@ -81,9 +84,12 @@ export interface OrcaSonarBudget {
 }
 
 export interface OrcaSonarStatelessStackProps extends StackProps {
-  /** `beta` or `prod`, for names and logs. */
+  /**
+   * `dev` or `prod`, for names and logs, and the prefix of the SSM parameters the stack reads: its own
+   * (`./constants.ts`) and the platform's (`../shared/platform.ts`).
+   */
   readonly stageSlug: string;
-  /** Origins whose pages may call the API from the browser: the docs hosts and OrcaUI's. */
+  /** Origins whose pages may call the API from the browser: the docs hosts and the portal's. */
   readonly corsAllowOrigins: string[];
   /** SSM parameters holding the Cognito app client IDs whose ID tokens the authorizer accepts. */
   readonly allowedClientIdParameters: string[];
@@ -97,10 +103,15 @@ export interface OrcaSonarStatelessStackProps extends StackProps {
   /** REST API access logs need API Gateway's account-level CloudWatch role; turn them on where it exists. */
   readonly accessLogs: boolean;
   readonly logRetention: RetentionDays;
-  /** Addresses that hear the alarms and the budget's notices by email; each confirms its subscription once. */
+  /** Addresses that hear the budget's notices by email; each confirms its subscription once. */
   readonly alertEmails: string[];
-  /** The Cognito group whose members may read the audit log, or `*` for every caller the authorizer accepts. */
-  readonly auditGroup: string;
+  /**
+   * The name of the account's SNS topic that AWS Chatbot posts to the stage's alerts Slack channel. The spend alarms
+   * publish to it; without one, no alarm notifies anyone.
+   */
+  readonly alertsTopicName?: string;
+  /** The Cognito groups whose members may read the audit log, or `['*']` for every caller the authorizer accepts. */
+  readonly auditGroups: string[];
 }
 
 const NODE_RUNTIME = Runtime.NODEJS_24_X;
@@ -201,8 +212,8 @@ const staticGet = (
 };
 
 /**
- * OrcaSonar's API and functions: a regional REST API at `sonar.<stage zone>`, behind AWS WAF, with a Lambda
- * authorizer that accepts Cognito ID tokens from allowed clients only.
+ * OrcaSonar's API and functions: a regional REST API at the stage's hostname, such as `orcasonar.ccgcm.dev`, behind
+ * AWS WAF, with a Lambda authorizer that accepts Cognito ID tokens from allowed clients only.
  *
  *   POST /api/v1/chat           chat Lambda, streamed (server-sent events)
  *   GET  /api/v1/chat/history…  query Lambda: the caller's own conversations
@@ -216,11 +227,14 @@ const staticGet = (
  *
  * Only routes that need a token reach a function: the open ones are answered by API Gateway from mock integrations.
  * A REST API rather than the HTTP API OrcaBus services use, because HTTP APIs cannot stream and stop at 30 seconds.
- * The functions run outside the VPC: they call nothing but AWS APIs. Only spend over a limit, a caller's daily cap or
- * 95% of the month's budget, notifies anyone, on the account's alerts Slack channel; the other alarms change state in
- * CloudWatch only.
+ * The functions run outside a VPC: they call nothing but AWS APIs, and the authorizer fetches the pool's public signing
+ * keys. Only spend over a limit, a caller's daily cap or 95% of the month's budget, notifies anyone, on the stage's
+ * alerts Slack channel once it has one; the other alarms change state in CloudWatch only.
  */
 export class OrcaSonarStatelessStack extends Stack {
+  /** Where the metrics counted from the functions' logs go: the stage's own namespace. */
+  private readonly namespace: string;
+
   constructor(scope: Construct, id: string, props: OrcaSonarStatelessStackProps) {
     super(scope, id, props);
     // Which commit is deployed, as a stack output.
@@ -229,27 +243,29 @@ export class OrcaSonarStatelessStack extends Stack {
     if (!props.allowedModelIds.includes(props.answerModelId)) {
       throw new Error(`answerModelId ${props.answerModelId} is not in allowedModelIds`);
     }
+    this.namespace = metricNamespace(props.stageSlug);
 
+    const names = ssmParameters(props.stageSlug);
+    const platform = platformParameters(props.stageSlug);
     const parameter = (name: string) => StringParameter.valueForStringParameter(this, name);
-    const key = Key.fromKeyArn(this, 'SonarKey', parameter(SSM_PARAMETERS.keyArn));
+    const key = Key.fromKeyArn(this, 'SonarKey', parameter(names.keyArn));
     const table = Table.fromTableAttributes(this, 'Table', {
-      tableName: parameter(SSM_PARAMETERS.tableName),
+      tableName: parameter(names.tableName),
       encryptionKey: key,
     });
     const recordsBucket = Bucket.fromBucketAttributes(this, 'RecordsBucket', {
-      bucketName: parameter(SSM_PARAMETERS.recordsBucketName),
+      bucketName: parameter(names.recordsBucketName),
       encryptionKey: key,
     });
     const ingestBucket = Bucket.fromBucketAttributes(this, 'IngestBucket', {
-      bucketName: parameter(SSM_PARAMETERS.ingestBucketName),
+      bucketName: parameter(names.ingestBucketName),
       encryptionKey: key,
     });
-    const knowledgeBaseId = parameter(SSM_PARAMETERS.knowledgeBaseId);
+    const knowledgeBaseId = parameter(names.knowledgeBaseId);
     const knowledgeBaseArn = `arn:${Aws.PARTITION}:bedrock:${this.region}:${this.account}:knowledge-base/${knowledgeBaseId}`;
-    const guardrailId = parameter(SSM_PARAMETERS.guardrailId);
+    const guardrailId = parameter(names.guardrailId);
 
-    const zoneName = parameter(HOSTED_ZONE_NAME_PARAMETER);
-    const domainName = `${API_DOMAIN_PREFIX}.${zoneName}`;
+    const domainName = parameter(platform.hostname);
     const apiUrl = `https://${domainName}/${API_BASE_PATH}`;
 
     const common = {
@@ -266,8 +282,8 @@ export class OrcaSonarStatelessStack extends Stack {
       environment: {
         ...common,
         GUARDRAIL_ID: guardrailId,
-        GUARDRAIL_VERSION: parameter(SSM_PARAMETERS.guardrailVersion),
-        GUARDRAIL_VERSION_PARAMETER: SSM_PARAMETERS.guardrailVersion,
+        GUARDRAIL_VERSION: parameter(names.guardrailVersion),
+        GUARDRAIL_VERSION_PARAMETER: names.guardrailVersion,
         ANSWER_MODEL_ID: props.answerModelId,
         MONTHLY_BUDGET_USD: String(props.budget.monthlyUsd),
         MONTHLY_WARNING_SHARE: String(props.budget.monthlyWarningShare),
@@ -297,7 +313,7 @@ export class OrcaSonarStatelessStack extends Stack {
     StringParameter.fromStringParameterName(
       this,
       'GuardrailVersionParameter',
-      SSM_PARAMETERS.guardrailVersion
+      names.guardrailVersion
     ).grantRead(chat);
 
     const query = this.function('QueryFunction', 'query.ts', props, {
@@ -325,7 +341,7 @@ export class OrcaSonarStatelessStack extends Stack {
     const audit = this.function('AuditFunction', 'audit.ts', props, {
       timeout: Duration.seconds(29),
       memorySize: 512,
-      environment: { ...common, AUDIT_GROUP: props.auditGroup },
+      environment: { ...common, AUDIT_GROUPS: props.auditGroups.join(',') },
     });
     table.grantReadData(audit);
     audit.addToRolePolicy(
@@ -339,24 +355,43 @@ export class OrcaSonarStatelessStack extends Stack {
       timeout: Duration.seconds(10),
       memorySize: 256,
       environment: {
-        USER_POOL_ID: parameter(USER_POOL_ID_PARAMETER),
+        USER_POOL_ID: parameter(platform.userPoolId),
         CLIENT_IDS: Fn.join(',', props.allowedClientIdParameters.map(parameter)),
       },
     });
 
-    const api = this.api(props, { chat, query, audit, authorizerFunction, domainName });
-    this.firewall(api);
-    this.ingestion(props, { table, ingestBucket, knowledgeBaseArn, knowledgeBaseId });
+    const api = this.api(props, {
+      chat,
+      query,
+      audit,
+      authorizerFunction,
+      domainName,
+      certificateArn: parameter(platform.certificateArn),
+      hostedZoneId: parameter(platform.hostedZoneId),
+      delegationRoleArn: parameter(platform.delegationRoleArn),
+    });
+    this.firewall(api, props);
+    this.ingestion(props, {
+      table,
+      ingestBucket,
+      knowledgeBaseArn,
+      knowledgeBaseId,
+      dataSourceId: parameter(names.dataSourceId),
+    });
     this.budget(props, chat.role as Role, this.budgetTopic(props));
-    const channel = Topic.fromTopicArn(
-      this,
-      'AlertsChannelTopic',
-      this.formatArn({ service: 'sns', resource: ALERTS_CHANNEL_TOPIC_NAME })
-    );
+    // The topic is the account's, made with the stage's AWS Chatbot channel configuration: the stack only names it as
+    // an alarm action, and never sets its policy, whose default lets the account's alarms publish.
+    const channel = props.alertsTopicName
+      ? Topic.fromTopicArn(
+          this,
+          'AlertsChannelTopic',
+          this.formatArn({ service: 'sns', resource: props.alertsTopicName })
+        )
+      : undefined;
     this.alarms(api, { chat, query, audit }, channel, props.budget);
 
     new StringParameter(this, 'ApiUrlParameter', {
-      parameterName: SSM_PARAMETERS.apiUrl,
+      parameterName: names.apiUrl,
       stringValue: apiUrl,
       description: 'OrcaSonar API base URL',
     });
@@ -414,7 +449,14 @@ export class OrcaSonarStatelessStack extends Stack {
       query: NodejsFunction;
       audit: NodejsFunction;
       authorizerFunction: NodejsFunction;
+      /** The API's hostname. */
       domainName: string;
+      /** A certificate for the hostname, in the stack's region. */
+      certificateArn: string;
+      /** The hostname's zone, in another account. */
+      hostedZoneId: string;
+      /** The role in the zone's account that lets this account write the hostname's records there. */
+      delegationRoleArn: string;
     }
   ): RestApi {
     const accessLogs = props.accessLogs
@@ -425,7 +467,7 @@ export class OrcaSonarStatelessStack extends Stack {
       : undefined;
 
     const api = new RestApi(this, 'Api', {
-      restApiName: 'OrcaSonarApi',
+      restApiName: `OrcaSonarApi-${props.stageSlug}`,
       description: 'OrcaSonar: answers and search over UMCCR documentation',
       endpointConfiguration: { types: [EndpointType.REGIONAL] },
       disableExecuteApiEndpoint: true,
@@ -531,30 +573,39 @@ export class OrcaSonarStatelessStack extends Stack {
 
     const domain = new DomainName(this, 'ApiDomain', {
       domainName: parts.domainName,
-      certificate: Certificate.fromCertificateArn(
-        this,
-        'Certificate',
-        StringParameter.valueForStringParameter(this, CERTIFICATE_ARN_PARAMETER)
-      ),
+      certificate: Certificate.fromCertificateArn(this, 'Certificate', parts.certificateArn),
       endpointType: EndpointType.REGIONAL,
       securityPolicy: SecurityPolicy.TLS_1_2,
     });
     domain.addBasePathMapping(api, { stage: api.deploymentStage });
 
-    new ARecord(this, 'ApiAlias', {
-      zone: HostedZone.fromHostedZoneAttributes(this, 'Zone', {
-        hostedZoneId: StringParameter.valueForStringParameter(this, HOSTED_ZONE_ID_PARAMETER),
-        zoneName: StringParameter.valueForStringParameter(this, HOSTED_ZONE_NAME_PARAMETER),
-      }),
-      recordName: API_DOMAIN_PREFIX,
-      target: RecordTarget.fromAlias(new ApiGatewayDomain(domain)),
+    // The hostname's zone is in umccr-dns-prod, whose delegation role lets this account write records there. The
+    // custom resource (cdk-cross-account-route53) assumes that role to UPSERT the alias, and DELETEs the alias with the
+    // stack. Renaming the hostname leaves the old record behind: delete it by hand. The role's ARN comes from SSM, a
+    // deploy-time token, so Arn.split turns it into Fn::Split and Fn::Select.
+    const role = Arn.split(parts.delegationRoleArn, ArnFormat.SLASH_RESOURCE_NAME);
+    new CrossAccountRoute53RecordSet(this, 'ApiAlias', {
+      delegationRoleName: role.resourceName!,
+      delegationRoleAccount: role.account!,
+      hostedZoneId: parts.hostedZoneId,
+      resourceRecordSets: [
+        {
+          Name: parts.domainName,
+          Type: 'A',
+          AliasTarget: {
+            DNSName: domain.domainNameAliasDomainName,
+            HostedZoneId: domain.domainNameAliasHostedZoneId,
+            EvaluateTargetHealth: false,
+          },
+        },
+      ],
     });
 
     return api;
   }
 
   /** AWS managed rules and a per-address rate limit, in front of the whole API. */
-  private firewall(api: RestApi): void {
+  private firewall(api: RestApi, props: OrcaSonarStatelessStackProps): void {
     const managed = (name: string, priority: number, countOnly: string[] = []) => ({
       name,
       priority,
@@ -579,7 +630,7 @@ export class OrcaSonarStatelessStack extends Stack {
       defaultAction: { allow: {} },
       visibilityConfig: {
         cloudWatchMetricsEnabled: true,
-        metricName: 'OrcaSonarApi',
+        metricName: `OrcaSonarApi-${props.stageSlug}`,
         sampledRequestsEnabled: true,
       },
       rules: [
@@ -618,13 +669,13 @@ export class OrcaSonarStatelessStack extends Stack {
    * chat function logs, and failed searches, documents and feedback from the API's 5XX responses.
    *
    * Only spend over a limit, a cost leaving its bounds, tells `channel`, as it fires and not as it clears: the limits
-   * warn, and answers go on. The rest notify no one: their state is in CloudWatch, and the logs, and the audit log for
-   * answers, say what failed.
+   * warn, and answers go on. Without a channel, they notify no one either. The rest notify no one: their state is in
+   * CloudWatch, and the logs, and the audit log for answers, say what failed.
    */
   private alarms(
     api: RestApi,
     fns: { chat: NodejsFunction; query: NodejsFunction; audit: NodejsFunction },
-    channel: ITopic,
+    channel: ITopic | undefined,
     budget: OrcaSonarStatelessStackProps['budget']
   ): void {
     for (const [name, fn] of Object.entries({
@@ -670,26 +721,33 @@ export class OrcaSonarStatelessStack extends Stack {
     // one new overrun, and a short period lets the next one alarm again.
     const overLimit = (limit: string) =>
       FilterPattern.all(outcome('over-limit'), FilterPattern.stringValue('$.limit', '=', limit));
-    const notify = new SnsAction(channel);
-    this.outcomeAlarm('MonthlyBudgetNearlySpent', fns.chat, {
-      description:
-        `OrcaSonar's spend this month reached ${Math.round(budget.monthlyWarningShare * 100)}% of its ` +
-        `$${budget.monthlyUsd} budget. Answers go on until ` +
-        'AWS Budgets stops them, once the whole budget is spent, for the rest of the month. The chat function ' +
-        'logs it as outcome over-limit with limit month, spentUsd and limitUsd.',
-      pattern: overLimit('month'),
-      threshold: 1,
-      period: Duration.minutes(5),
-    }).addAlarmAction(notify);
-    this.outcomeAlarm('CallerCapSpent', fns.chat, {
-      description:
-        `A reader's (or a machine client's) spend on OrcaSonar answers today went over the ` +
-        `$${budget.callerDailyUsd} daily cap. Answers go on. The chat function logs it as outcome over-limit ` +
-        "with limit caller, the caller and the exchange; the audit log has the exchange, with the caller's email.",
-      pattern: overLimit('caller'),
-      threshold: 1,
-      period: Duration.minutes(5),
-    }).addAlarmAction(notify);
+    const spendAlarms = [
+      this.outcomeAlarm('MonthlyBudgetNearlySpent', fns.chat, {
+        description:
+          `OrcaSonar's spend this month reached ${Math.round(budget.monthlyWarningShare * 100)}% of its ` +
+          `$${budget.monthlyUsd} budget. Answers go on until ` +
+          'AWS Budgets stops them, once the whole budget is spent, for the rest of the month. The chat function ' +
+          'logs it as outcome over-limit with limit month, spentUsd and limitUsd.',
+        pattern: overLimit('month'),
+        threshold: 1,
+        period: Duration.minutes(5),
+      }),
+      this.outcomeAlarm('CallerCapSpent', fns.chat, {
+        description:
+          `A reader's (or a machine client's) spend on OrcaSonar answers today went over the ` +
+          `$${budget.callerDailyUsd} daily cap. Answers go on. The chat function logs it as outcome over-limit ` +
+          "with limit caller, the caller and the exchange; the audit log has the exchange, with the caller's email.",
+        pattern: overLimit('caller'),
+        threshold: 1,
+        period: Duration.minutes(5),
+      }),
+    ];
+    if (channel) {
+      const notify = new SnsAction(channel);
+      for (const alarm of spendAlarms) {
+        alarm.addAlarmAction(notify);
+      }
+    }
 
     new Alarm(this, 'ApiServerErrorsAlarm', {
       alarmDescription:
@@ -703,7 +761,7 @@ export class OrcaSonarStatelessStack extends Stack {
     });
   }
 
-  /** An alarm on an outcome a function logs itself, counted as a metric in the `OrcaSonar` namespace. */
+  /** An alarm on an outcome a function logs itself, counted as a metric in the stage's namespace. */
   private outcomeAlarm(
     name: string,
     fn: NodejsFunction,
@@ -711,7 +769,7 @@ export class OrcaSonarStatelessStack extends Stack {
   ): Alarm {
     const logged = new MetricFilter(this, `${name}Metric`, {
       logGroup: fn.logGroup,
-      metricNamespace: 'OrcaSonar',
+      metricNamespace: this.namespace,
       metricName: name,
       filterPattern: options.pattern,
       metricValue: '1',
@@ -738,12 +796,13 @@ export class OrcaSonarStatelessStack extends Stack {
       ingestBucket: ReturnType<typeof Bucket.fromBucketAttributes>;
       knowledgeBaseArn: string;
       knowledgeBaseId: string;
+      dataSourceId: string;
     }
   ): void {
     const environment = {
       TABLE_NAME: parts.table.tableName,
       KNOWLEDGE_BASE_ID: parts.knowledgeBaseId,
-      DATA_SOURCE_ID: StringParameter.valueForStringParameter(this, SSM_PARAMETERS.dataSourceId),
+      DATA_SOURCE_ID: parts.dataSourceId,
     };
     const mark = this.function('IngestMarkFunction', 'ingest-mark.ts', props, {
       timeout: Duration.seconds(10),
@@ -806,7 +865,7 @@ export class OrcaSonarStatelessStack extends Stack {
     // A job that fails leaves the index stale; the run function logs it as job-failed and starts another next time.
     const jobsFailed = new MetricFilter(this, 'IngestJobsFailedMetric', {
       logGroup: run.logGroup,
-      metricNamespace: 'OrcaSonar',
+      metricNamespace: this.namespace,
       metricName: 'IngestionJobsFailed',
       filterPattern: FilterPattern.stringValue('$.outcome', '=', 'job-failed'),
       metricValue: '1',
