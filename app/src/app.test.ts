@@ -18,6 +18,16 @@ const ADMIN = {
     },
   },
 };
+const DEVELOPER = {
+  requestContext: {
+    authorizer: {
+      sub: 'developer-1',
+      clientId: 'portal-app',
+      email: 'dev@example.org',
+      groups: 'devs',
+    },
+  },
+};
 const ORIGIN = 'https://docs.dev.umccr.org';
 
 const post = (path: string, body: unknown, headers: Record<string, string> = {}) =>
@@ -827,6 +837,26 @@ describe('audit log, read', () => {
       const open = createApp({ ...deps, auditGroup: '*' });
       expect((await open.request(get(path), undefined, READER)).status).toBe(200);
       expect((await open.request(get(path), undefined, {})).status).toBe(401);
+    }
+  );
+
+  // Dev's setting is `admin,devs`.
+  test.each(AUDIT_PATHS)(
+    '%s is open to a member of any listed group, and to no one else',
+    async (path) => {
+      const { deps } = seeded();
+      const listed = createApp({ ...deps, auditGroup: 'admin, devs' });
+      expect((await listed.request(get(path), undefined, ADMIN)).status).toBe(200);
+      expect((await listed.request(get(path), undefined, DEVELOPER)).status).toBe(200);
+      expect((await listed.request(get(path), undefined, READER)).status).toBe(403);
+
+      const neither = createApp({ ...deps, auditGroup: 'ops,curators' });
+      expect((await neither.request(get(path), undefined, ADMIN)).status).toBe(403);
+      // `*` opens the audit log only on its own.
+      const starred = createApp({ ...deps, auditGroup: 'devs,*' });
+      expect((await starred.request(get(path), undefined, READER)).status).toBe(403);
+      const blank = createApp({ ...deps, auditGroup: ' , ' });
+      expect((await blank.request(get(path), undefined, ADMIN)).status).toBe(403);
     }
   );
 

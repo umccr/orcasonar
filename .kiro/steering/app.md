@@ -79,7 +79,8 @@ steering.
 has reached the `limit`, `caller` (the daily cap) or `month` (95% of the month's budget), with `spentUsd` and
 `limitUsd`; the answer goes ahead. `token-refused` names its `reason`: `expired`, `wrong-client`, `invalid`,
 `keys-unavailable` or `unexpected`. `job-complete` carries `documentsFailed` and `metadataMissing`. No alarm counts
-those two; only the two alarms on `over-limit` notify anyone, on the account's alerts channel, as they fire.
+those two; only the two alarms on `over-limit` notify anyone, on the stage's alerts channel once it names one, as
+they fire.
 
 ## The Sonar table
 

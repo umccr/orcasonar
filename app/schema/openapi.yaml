@@ -8,8 +8,10 @@ info:
     "message"}}`. Answers are Markdown that cites sources as `[n]`; titles and snippets are plain text. Clients must
     never insert any of them into a page as HTML.
 servers:
-  - url: https://sonar.prod.umccr.org/api/v1
-  - url: https://sonar.dev.umccr.org/api/v1
+  - url: https://orcasonar.ccgcm.dev/api/v1
+    description: Dev
+  - url: https://orcasonar.ccgcm.org/api/v1
+    description: Prod, not deployed yet
 security:
   - cognitoIdToken: []
 paths:
@@ -152,11 +154,10 @@ paths:
     get:
       summary: The audit log, newest first (administrators only)
       description: |
-        Who asked what, and how it was answered: answered, not-covered and failed exchanges, kept 30 days. In prod,
-        only members of the audit group (`admin` in the data-portal user pool) may read it, and anyone else gets
-        `403`; in beta, for now, any accepted token may. To read
-        the next page, pass `nextCursor` as `cursor` with the same filters: the cursor keeps the window, so `from` and
-        `to` are not needed again.
+        Who asked what, and how it was answered: answered, not-covered and failed exchanges, kept 30 days. Only
+        members of the stage's audit groups may read it, `admin` in prod and `admin` or `devs` in dev, and anyone else
+        gets `403`. To read the next page, pass `nextCursor` as `cursor` with the same filters: the cursor keeps the
+        window, so `from` and `to` are not needed again.
       parameters:
         - { $ref: '#/components/parameters/From' }
         - { $ref: '#/components/parameters/To' }
@@ -276,14 +277,16 @@ paths:
                 properties:
                   status: { type: string, enum: [ok] }
                   version: { type: string, description: 'The deployed commit, short SHA' }
-                  stage: { type: string, enum: [beta, prod] }
+                  stage: { type: string, enum: [dev, prod] }
 components:
   securitySchemes:
     cognitoIdToken:
       type: http
       scheme: bearer
       bearerFormat: JWT
-      description: A Cognito ID token from the data-portal user pool, issued to an allowed app client.
+      description: |
+        A Cognito ID token from the stage's `ccgcm-auth-<stage>` user pool, issued to an allowed app client: the docs
+        site's or the portal's.
   parameters:
     From:
       name: from

@@ -1,12 +1,13 @@
 # API
 
-Version 1 lives under `https://sonar.<stage>.umccr.org/api/v1`. The OpenAPI contract is
+Version 1 lives under `https://orcasonar.ccgcm.dev/api/v1` in dev, and will live under
+`https://orcasonar.ccgcm.org/api/v1` in prod, which is not deployed yet. The OpenAPI contract is
 [app/schema/openapi.yaml](../app/schema/openapi.yaml); a test keeps it in step with the routes the API serves.
 
 ## Browsing the API
 
 Each stage serves its contract beside the API, with no token: Swagger UI at `/schema/swagger-ui/`, as on
-[sonar.dev.umccr.org](https://sonar.dev.umccr.org/schema/swagger-ui/), and the contract as JSON at
+[orcasonar.ccgcm.dev](https://orcasonar.ccgcm.dev/schema/swagger-ui/), and the contract as JSON at
 `/schema/openapi.json`, for clients and code generators. The served contract names one server, `/api/v1` on the same
 host, so "Try it out" calls the stage that served the page. For an endpoint that needs a token, choose **Authorize**
 and paste an ID token; the page keeps it only until you close it. Swagger UI loads from jsDelivr at a pinned version,
@@ -14,11 +15,11 @@ checked against its hashes, under a Content-Security-Policy that allows nothing 
 
 ## Authentication
 
-Send a Cognito ID token from the `data-portal-<stage>` pool as `Authorization: Bearer <token>`, issued to an allowed
-app client: the docs platform's `docs-app`, OrcaUI's, or in beta the dev pool's `localhost` client, for portal apps
-run on a developer's machine, such as the OrcaSonar Console. CORS allows only deployed hosts, so a local app's dev
-server proxies its calls. A missing, expired or foreign token, such as a machine token from the OrcaBus token service,
-gets `401`: refresh it and retry once. `/health` and `/schema/` need no token.
+Send a Cognito ID token from the stage's `ccgcm-auth-<stage>` pool as `Authorization: Bearer <token>`, issued to an
+allowed app client: the docs site's `ccgcm-docs-<stage>` or the portal's `ccgcm-portal-<stage>`. In dev the portal's
+client also serves portal apps run on a developer's machine, at `http://localhost:3000`. CORS allows only deployed
+hosts, so a local app's dev server proxies its calls. A missing, expired or foreign token, such as one from the pool's
+other clients, gets `401`: refresh it and retry once. `/health` and `/schema/` need no token.
 
 The authorizer passes the reader's `sub`, client ID, email and groups to the functions; the email is kept only in
 the [audit log](#the-audit-log), which also needs the reader's group.
@@ -27,8 +28,8 @@ the [audit log](#the-audit-log), which also needs the reader's group.
 
 ```http
 POST /api/v1/chat HTTP/1.1
-Host: sonar.prod.umccr.org
-Origin: https://docs.umccr.org
+Host: orcasonar.ccgcm.dev
+Origin: https://docs.ccgcm.dev
 Authorization: Bearer eyJraWQiOi…
 Accept: text/event-stream
 Content-Type: application/json
@@ -53,7 +54,7 @@ event: delta
 data: {"text":"Add one entry to the site registry"}
 
 event: citations
-data: [{"id":"platform:onboarding","title":"Onboarding a repository","url":"https://docs.umccr.org/platform/onboarding/","site":"platform","snippet":"…","score":0.82,"ref":1}]
+data: [{"id":"platform:onboarding","title":"Onboarding a repository","url":"https://docs.ccgcm.dev/platform/onboarding/","site":"platform","snippet":"…","score":0.82,"ref":1}]
 
 event: done
 data: {"usage":{"inputTokens":4920,"outputTokens":388},"costUsd":0.0213}
@@ -75,8 +76,9 @@ It masks email addresses and phone numbers in an answer as `{EMAIL}` and `{PHONE
 The answer is Markdown: paragraphs, lists, emphasis, code, links and now and then a small table. `[n]` cites the
 citation whose `ref` is n; citations are listed in the order the answer first cites them, so `ref` is not their
 position. Render the answer with a Markdown renderer that passes no raw HTML through, or show it as text; never insert
-it into a page as HTML. Titles and snippets are plain text. Citation URLs point at `docs.umccr.org`; a client on
-another docs host, such as `docs.dev.umccr.org`, should rewrite the origin to its own.
+it into a page as HTML. Titles and snippets are plain text. Citation URLs point at the stage's docs site,
+`docs.ccgcm.dev` in dev, where `make ingest-dev` points them; a client on another docs host should rewrite the origin
+to its own.
 
 ## Other endpoints
 
@@ -110,9 +112,10 @@ first appears after the first page waits for the next first page.
 ## The audit log
 
 For administrators: who asked what, how it was answered and what it cost, for the last 30 days. Who may read it is
-`AUDIT_GROUP` in `infrastructure/stage/config.ts`: in prod, members of the `admin` group in the `data-portal-prod`
-pool, and anyone else gets `403 forbidden`; in beta, for now, `*`, any token the API accepts. It holds answered,
-not-covered and failed exchanges; requests refused as invalid are not kept.
+`AUDIT_GROUP` in `infrastructure/stage/config.ts`, a comma-separated list of Cognito groups: members of `admin` or
+`devs` in dev, and of `admin` in prod; anyone else gets `403 forbidden`. The groups come in the ID token, from the
+pool's pre-token Lambda. It holds answered, not-covered and failed exchanges; requests refused as invalid are not
+kept.
 
 | Endpoint                                    | Query                                                                                                                | Response                                                                                                                                                                                                          |
 | ------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -135,7 +138,7 @@ ended that way, and `total` counts every matching row across the pages.
 
 ```http
 GET /api/v1/audit/exchanges?caller=someone%40umccr.org&limit=20 HTTP/1.1
-Host: sonar.prod.umccr.org
+Host: orcasonar.ccgcm.dev
 Authorization: Bearer eyJraWQiOi…
 ```
 

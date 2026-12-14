@@ -37,15 +37,17 @@ orcasonar/
 │       ├── config/env.ts         # the functions' environment, parsed with zod
 │       ├── lib/                  # the error shape, IDs, logging, paging and Melbourne time
 │       └── testing/fakes.ts      # in-memory implementations, sample passages and a scripted answer
-├── bin/deploy.ts                 # the CDK app: one toolchain stack per run, by -c deployMode=stateful|stateless
+├── bin/deploy.ts                 # the CDK app, by -c deployMode=stage|stateful|stateless
 ├── infrastructure/
-│   ├── environments.ts           # the accounts: beta (dev), prod and the toolchain account
-│   ├── shared/                   # platform.ts (accounts, shared SSM names, OrcaUI's hosts) and git-commit.ts
+│   ├── environments.ts           # each stage's account and the pipelines': all umccr-intelligence-prod
+│   ├── shared/                   # platform.ts (the account, the platform's SSM names) and git-commit.ts
 │   ├── stage/                    # config.ts (settings per stage), constants.ts (names both stacks share),
-│   │                             # stateful-stack.ts, stateless-stack.ts, api-docs.ts (OpenAPI JSON, Swagger UI)
-│   └── toolchain/                # the pipelines: deployment-pipeline.ts, as in umccr/docs-platform, and a stack each
-├── test/                         # Jest: the stage stacks with cdk-nag, the toolchain stacks, the pipeline construct
-├── docs/                         # these pages, published at docs.umccr.org/orcasonar/
+│   │                             # stateful-stack.ts, stateless-stack.ts, api-docs.ts (OpenAPI JSON, Swagger UI),
+│   │                             # stage-stacks.ts (a stage's two stacks, deployed by hand with pnpm cdk-stage)
+│   └── toolchain/                # the pipelines, not deployed yet: deployment-pipeline.ts and a stack each
+├── scripts/ingest-docs.sh        # make ingest-dev: export the docs sites and upload them to the ingest bucket
+├── test/                         # Jest: the stage stacks with cdk-nag, cdk-stage's names, the pipelines
+├── docs/                         # these pages, published at docs.ccgcm.dev/orcasonar/ (and docs.umccr.org)
 └── .github/workflows/pr-tests.yml  # checks on pull requests and on main
 ```
 
@@ -94,7 +96,8 @@ All six run outside a VPC. `NodejsFunction` bundles each to CommonJS for `node24
 - **Refused tokens** are logged as `token-refused` with a `reason`. `aws/cognito.ts` reads the reason from the class of
   the error `aws-jwt-verify` threw, never its name, which minifying changes. A token naming another pool's issuer is
   refused with `ParameterValidationError` before its signature is checked, so it counts as `invalid`.
-- **The audit log** is read only by members of `AUDIT_GROUP`, which only the audit function is given. Each read is
+- **The audit log** is read only by members of the groups in `AUDIT_GROUP`, comma-separated, or by everyone where it
+  is `*` alone; only the audit function is given it. Each read is
   logged as `audit-read` with the viewer's `sub`, never with what it returned.
 - **History** is always the token's own `sub`, never a parameter, and maps audit entries field by field, so nothing
   the audit log adds (email, client, cost, tokens, model, guardrail) reaches it.
@@ -130,8 +133,8 @@ has reached the `limit`: `caller`, the daily cap, or `month`, 95% of the month's
 `MonthlyBudgetNearlySpentAlarm` when it is `month`.
 `token-refused` names its `reason`: `expired`, `wrong-client`, `invalid`, `keys-unavailable` or `unexpected`.
 `job-complete` carries the job's counts, `documentsFailed` and `metadataMissing` among them. No alarm counts those two
-outcomes: the runbook's queries find them. Of the alarms, only the two on `over-limit` notify anyone
-([deploy.md](deploy.md#alerts)).
+outcomes: the runbook's queries find them. Of the alarms, only the two on `over-limit` notify anyone, and only once the
+stage names an alerts topic ([deploy.md](deploy.md#alerts)).
 
 The query and audit functions' failures reach `ApiServerErrorsAlarm`, which counts the API's 5XX responses.
 
@@ -163,31 +166,40 @@ after 30 days, and `eval-set/`, which is kept.
 
 ## The infrastructure
 
-`bin/deploy.ts` synthesizes one toolchain stack per run: `pnpm cdk-stateful …` and `pnpm cdk-stateless …` set
-`-c deployMode`, without which the app throws. Each toolchain stack is a pipeline that builds its stage stack per
-stage, at `<toolchain stack>/DeploymentPipeline/<Beta|Prod>/<stack>` ([deploy.md](deploy.md#what-gets-deployed)).
+`bin/deploy.ts` synthesizes what `-c deployMode` names, and throws without it. `pnpm cdk-stage …` builds the two
+stacks of each stage in `DEPLOYED_STAGES`, dev only for now, at `Dev/OrcaSonarStatefulStack` and
+`Dev/OrcaSonarStatelessStack`, to deploy by hand. `pnpm cdk-stateful …` and `pnpm cdk-stateless …` build one toolchain
+stack each, a pipeline that builds its stage stack per stage at
+`<toolchain stack>/DeploymentPipeline/<Dev|Prod>/<stack>`. Both give a stage's stacks the same names,
+`Dev-OrcaSonarStatefulStack` and `Dev-OrcaSonarStatelessStack` (`stageStackName`), so the pipelines take over the
+stacks deployed by hand ([deploy.md](deploy.md)).
 
-SSM is the interface between the stacks: the stateful stack writes `/orcasonar/*` (`SSM_PARAMETERS` in
-`constants.ts`), and the stateless stack reads them, and other repositories' parameters
-([deploy.md](deploy.md#parameters)), when it deploys. Settings per stage are in `infrastructure/stage/config.ts`:
-change them there, not in a stack.
+SSM is the interface between the stacks: the stateful stack writes `/orcasonar/<stage>/…` (`ssmParameters` in
+`constants.ts`), and the stateless stack reads them when it deploys, with the platform's parameters under the same
+prefix (`platformParameters` in `shared/platform.ts`), which `umccr/infrastructure-unimelb` writes
+([deploy.md](deploy.md#parameters)). Both stages share one account, so every name that must be unique there carries the
+stage. Settings per stage are in `infrastructure/stage/config.ts`: change them there, not in a stack.
 
-| Setting                      | beta                                                               | prod                                                                       |
-| ---------------------------- | ------------------------------------------------------------------ | -------------------------------------------------------------------------- |
-| `DOCS_ORIGINS`, for CORS     | `https://docs.dev.umccr.org`                                       | `https://docs.umccr.org`, `https://docs.prod.umccr.org`                    |
-| `ANSWER_MODEL_ID`            | `au.anthropic.claude-sonnet-5`                                     | the same                                                                   |
-| `ALLOWED_MODEL_IDS`          | the answer model and `au.anthropic.claude-haiku-4-5-20251001-v1:0` | the same                                                                   |
-| `MODEL_REGIONS`              | ap-southeast-2, ap-southeast-4                                     | the same                                                                   |
-| `MONTHLY_BUDGET_USD`         | 10                                                                 | 50                                                                         |
-| `MONTHLY_WARNING_SHARE`      | 0.95                                                               | 0.95                                                                       |
-| `CALLER_DAILY_USD`           | 1                                                                  | 1                                                                          |
-| `AUDIT_GROUP`                | `*`, every accepted token, for now                                 | `admin`                                                                    |
-| `ACCESS_LOGS`                | on                                                                 | on                                                                         |
-| `ALERT_EMAILS`               | none yet                                                           | none yet                                                                   |
-| Data when a stack is deleted | deleted                                                            | kept (`RETAIN_ON_UPDATE_OR_DELETE`), and the table has deletion protection |
-| Log retention                | one month                                                          | three months                                                               |
+| Setting                      | dev                                                                        | prod                                                                       |
+| ---------------------------- | -------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
+| `DOCS_ORIGINS`, for CORS     | `https://docs.ccgcm.dev`                                                   | `https://docs.ccgcm.org`                                                   |
+| `PORTAL_ORIGINS`, for CORS   | `https://portal.ccgcm.dev`                                                 | `https://portal.ccgcm.org`                                                 |
+| `ALLOWED_CLIENTS`            | `docs`, `portal`: their IDs are `/orcasonar/dev/cognito/client_ids/<name>` | the same, under `/orcasonar/prod/`                                         |
+| `ANSWER_MODEL_ID`            | `au.anthropic.claude-sonnet-5`                                             | the same                                                                   |
+| `ALLOWED_MODEL_IDS`          | the answer model and `au.anthropic.claude-haiku-4-5-20251001-v1:0`         | the same                                                                   |
+| `MODEL_REGIONS`              | ap-southeast-2, ap-southeast-4                                             | the same                                                                   |
+| `MONTHLY_BUDGET_USD`         | 10                                                                         | 50                                                                         |
+| `MONTHLY_WARNING_SHARE`      | 0.95                                                                       | 0.95                                                                       |
+| `CALLER_DAILY_USD`           | 1                                                                          | 1                                                                          |
+| `AUDIT_GROUP`                | `admin,devs`                                                               | `admin`                                                                    |
+| `ACCESS_LOGS`                | on                                                                         | on                                                                         |
+| `ALERT_EMAILS`               | none yet                                                                   | none yet                                                                   |
+| `ALERTS_TOPIC_NAMES`         | none yet, so no alarm notifies anyone                                      | none yet                                                                   |
+| Data when a stack is deleted | deleted                                                                    | kept (`RETAIN_ON_UPDATE_OR_DELETE`), and the table has deletion protection |
+| Log retention                | one month                                                                  | three months                                                               |
 
-CORS also allows OrcaUI's hosts, `ORCAUI_ORIGINS` in `infrastructure/shared/platform.ts`. Before changing a stack:
+Prod is configured but not deployed: adding it to `DEPLOYED_STAGES` is what creates its stacks. Before changing a
+stack:
 
 - **Open routes never reach a function.** `/api/v1/health` and the two `/schema/` routes are mock integrations built
   by `staticGet` in `stateless-stack.ts`, with the body base64-encoded in the mapping template so that `$` and `#` are
@@ -212,26 +224,29 @@ actions pinned by commit SHA, read-only permissions and no persisted credentials
 
 **The pipelines** are self-mutating CDK pipelines (CodePipeline V2), one per stack, built by
 `infrastructure/toolchain/deployment-pipeline.ts`, adapted from OrcaBus's `DeploymentStackPipeline` so that nothing is
-named for OrcaBus ([diagram](design.md#deploying)). Steps run on CodeBuild's ARM Amazon Linux 2023 image with Node.js
-24 and install with `pnpm install --frozen-lockfile --ignore-scripts`. The stateful pipeline tests with `pnpm test`;
-the stateless one adds `cd app && pnpm check && pnpm test`. A failed run posts to the alerts Slack channel.
+named for OrcaBus ([diagram](design.md#deploying)). They are not deployed yet: they wait for the account's GitHub
+connection and Slack, and until then the stage stacks are deployed by hand. Steps run on CodeBuild's ARM Amazon
+Linux 2023 image with Node.js 24 and install with `pnpm install --frozen-lockfile --ignore-scripts`. The stateful
+pipeline tests with `pnpm test`; the stateless one adds `cd app && pnpm check && pnpm test`. A failed run posts to the
+alerts Slack channel.
 
 ## Commands
 
-| Command           | What it does                                                                                         |
-| ----------------- | ---------------------------------------------------------------------------------------------------- |
-| `corepack enable` | once, so that `pnpm` is the version `package.json` names                                             |
-| `make install`    | installs the workspace from the lockfile, and the git hook that runs pre-commit                      |
-| `make check`      | `pnpm audit` for the whole workspace, Prettier and ESLint outside `app/`, then every pre-commit hook |
-| `make check-all`  | `make check`, and the app's type check, lint and format check                                        |
-| `make test`       | the infrastructure tests: `tsc --noEmit`, then Jest with cdk-nag                                     |
-| `make test-all`   | `make test`, and the app's Vitest tests                                                              |
-| `make cdk-list`   | both toolchain stacks and, by construct path, the stage stacks each deploys                          |
-| `make cdk-synth`  | synthesizes both toolchain stacks, and with them every stage stack                                   |
-| `make dev`        | the API on `http://127.0.0.1:8787/api/v1`, in memory, with no AWS access; `PORT` changes the port    |
-| `make fix`        | Prettier and ESLint fixes, in both packages                                                          |
-| `make audit-fix`  | `pnpm audit --fix`: overrides that force patched versions                                            |
-| `make clean`      | removes `cdk.out`                                                                                    |
+| Command           | What it does                                                                                           |
+| ----------------- | ------------------------------------------------------------------------------------------------------ |
+| `corepack enable` | once, so that `pnpm` is the version `package.json` names                                               |
+| `make install`    | installs the workspace from the lockfile, and the git hook that runs pre-commit                        |
+| `make check`      | `pnpm audit` for the whole workspace, Prettier and ESLint outside `app/`, then every pre-commit hook   |
+| `make check-all`  | `make check`, and the app's type check, lint and format check                                          |
+| `make test`       | the infrastructure tests: `tsc --noEmit`, then Jest with cdk-nag                                       |
+| `make test-all`   | `make test`, and the app's Vitest tests                                                                |
+| `make cdk-list`   | the stage stacks `pnpm cdk-stage` deploys, then both toolchain stacks and the stage stacks each builds |
+| `make cdk-synth`  | synthesizes the stage stacks, then both toolchain stacks, and with them every stage stack              |
+| `make ingest-dev` | exports the docs sites and uploads them to dev's ingest bucket; `DRY_RUN=1`, `BUILD_ONLY=1`, `SITES=`  |
+| `make dev`        | the API on `http://127.0.0.1:8787/api/v1`, in memory, with no AWS access; `PORT` changes the port      |
+| `make fix`        | Prettier and ESLint fixes, in both packages                                                            |
+| `make audit-fix`  | `pnpm audit --fix`: overrides that force patched versions                                              |
+| `make clean`      | removes `cdk.out`                                                                                      |
 
 Run `make check-all && make test-all` before pushing. One test file: `pnpm exec jest test/stage.test.ts` at the root,
 or `pnpm exec vitest run src/services/budget.test.ts` in `app/`. `make dev` allows CORS from
@@ -239,11 +254,12 @@ or `pnpm exec vitest run src/services/budget.test.ts` in `app/`. `make dev` allo
 
 ## Tests
 
-- **The infrastructure tests** in `test/` build both stage stacks for beta and prod and assert on their templates: only
+- **The infrastructure tests** in `test/` build both stage stacks for dev and prod and assert on their templates: only
   `/health`, the API docs and CORS preflight are open, every Lambda integration is behind the authorizer, the chat role
-  can call only the Australian profiles, the WAF body rules only count, and only spend over a limit tells the
-  alerts channel, as it fires. `test/deployment-pipeline.test.ts` checks that nothing in the pipeline construct is named
-  for OrcaBus.
+  can call only the Australian profiles, the WAF body rules only count, every name carries the stage, the alias record
+  goes through the DNS account's delegation role, and only spend over a limit tells the alerts topic, as it fires, once
+  the stage names one. `test/stage-stacks.test.ts` checks the names, account and order `pnpm cdk-stage` deploys with.
+  `test/deployment-pipeline.test.ts` checks that nothing in the pipeline construct is named for OrcaBus.
 - **cdk-nag** v3 runs as a validation plugin, so an unacknowledged finding fails synth. The accepted AwsSolutions
   rules are in `ACCEPTED_RULES` in `test/stage.test.ts`, each with its reason; `test/cdk-nag-helpers.ts` explains v3's
   acknowledgements.
@@ -268,7 +284,7 @@ or `pnpm exec vitest run src/services/budget.test.ts` in `app/`. `make dev` allo
   invalid YAML, trailing whitespace and missing final newlines, and runs detect-secrets, ESLint and Prettier. Work on
   a branch and open a pull request.
 - **Never commit** a real ARN, bucket name, token or a person's email address. Account IDs appear only in
-  `infrastructure/shared/platform.ts`, as OrcaBus publishes them; deployed names come from SSM. `ALERT_EMAILS` takes
+  `infrastructure/shared/platform.ts`; deployed names come from SSM. `ALERT_EMAILS` takes
   team addresses only.
 - **Subresource Integrity hashes** look like secrets to detect-secrets: mark them `// pragma: allowlist secret`, as
   `api-docs.ts` does.
@@ -278,46 +294,47 @@ or `pnpm exec vitest run src/services/budget.test.ts` in `app/`. `make dev` allo
 
 ## Change these together
 
-| When you change                                                                 | Also change                                                                                                                                                                                                                                                              |
-| ------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| a model in `ANSWER_MODEL_ID` or `ALLOWED_MODEL_IDS`                             | its rates in `MODEL_PRICES` (`app/src/services/pricing.ts`), in US dollars per million tokens at the `au.` price, or the budget prices it as the most expensive model. Accept its agreement in every account first ([runbook](runbook.md#move-to-another-claude-model)). |
-| the model, the prompt or retrieval                                              | compare the answers on `eval-set/` before the change reaches readers                                                                                                                                                                                                     |
-| a route                                                                         | `ROUTES` in `app/src/app.ts`, `app/schema/openapi.yaml`, the method in `stateless-stack.ts` and [api.md](api.md). A route without a token must be a mock integration.                                                                                                    |
-| an error code                                                                   | `ErrorCode` in `app/src/lib/errors.ts`, the enum in `openapi.yaml`, `GATEWAY_ERRORS` in `stateless-stack.ts` if API Gateway can return it, and [api.md](api.md#errors)                                                                                                   |
-| a limit per request: question length, history, passages or answer tokens        | keep `ANSWER_HOLD_USD` (`app/src/services/budget.ts`) above the most an answer can then cost, and update `openapi.yaml` and [api.md](api.md#limits). `/chat`'s question stays within the 1,000 characters the grounding check reads                                      |
-| a log `outcome`                                                                 | the metric filters in `stateless-stack.ts`, and the query in [runbook.md](runbook.md#an-alarm-fired)                                                                                                                                                                     |
-| the audit index                                                                 | `AUDIT_INDEX` in both `app/src/aws/dynamodb.ts` and `infrastructure/stage/constants.ts`. Deploy the stateful stack, and wait until a new index is `ACTIVE`, before the stateless stack that queries it.                                                                  |
-| the guardrail's policies                                                        | the policy table in [guardrail.md](guardrail.md#what-it-checks), and follow [its steps](guardrail.md#change-the-guardrail): stateful first, then the stateless pipeline, the tests, and deleting old versions                                                            |
-| the knowledge base or its data source                                           | check the stateful diff for a replacement: a new knowledge base starts empty, so start an ingestion job after the deploy                                                                                                                                                 |
-| a calling app                                                                   | its client ID parameter in `ALLOWED_CLIENT_ID_PARAMETERS` and its hosts in `corsAllowOrigins` (`infrastructure/stage/config.ts`); OrcaUI's are in `infrastructure/shared/platform.ts`. Its Content-Security-Policy must allow `sonar.<stage>.umccr.org`.                 |
-| a UMCCR account, a shared SSM parameter's name, or OrcaUI's hosts               | `infrastructure/shared/platform.ts`, in step with `OrcaBus/platform-cdk-constructs`, where OrcaBus changes them first                                                                                                                                                    |
-| a docs host                                                                     | `DOCS_ORIGINS` here and `DOCS_DOMAIN_NAMES` in `umccr/docs-platform`'s `infrastructure/config.ts`                                                                                                                                                                        |
-| the API's domain or base path (`API_DOMAIN_PREFIX`, `API_BASE_PATH`)            | `SONAR_API_URLS` in `umccr/docs-platform`'s `infrastructure/config.ts`, which the chat panel and its Content-Security-Policy use; the docs platform does not read `/orcasonar/api-url`                                                                                   |
-| the stateful stack's name, or the ingest bucket's construct ID (`IngestBucket`) | `ORCASONAR_INGEST_BUCKET_NAME_PREFIX` in `umccr/docs-platform`'s `infrastructure/config.ts`: the publisher role's policy matches the bucket by the name CloudFormation generates from both                                                                               |
-| the publisher role's name or path, or `/orcasonar/ingest-bucket-name`           | the same names in `umccr/docs-platform`'s `infrastructure/config.ts`                                                                                                                                                                                                     |
-| `infrastructure/toolchain/deployment-pipeline.ts`                               | the same file in `umccr/docs-platform`                                                                                                                                                                                                                                   |
-| a pipeline's push filters                                                       | keep each list to 8 patterns, CodePipeline's limit (`MAX_TRIGGER_FILE_PATHS`); the pipeline construct refuses more                                                                                                                                                       |
-| the Swagger UI version                                                          | both of its hashes in `api-docs.ts`, with the command in the comment there                                                                                                                                                                                               |
+| When you change                                                                    | Also change                                                                                                                                                                                                                                                                                                                                                                 |
+| ---------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| a model in `ANSWER_MODEL_ID` or `ALLOWED_MODEL_IDS`                                | its rates in `MODEL_PRICES` (`app/src/services/pricing.ts`), in US dollars per million tokens at the `au.` price, or the budget prices it as the most expensive model. Accept its agreement in the account first ([runbook](runbook.md#move-to-another-claude-model)).                                                                                                      |
+| the model, the prompt or retrieval                                                 | compare the answers on `eval-set/` before the change reaches readers                                                                                                                                                                                                                                                                                                        |
+| a route                                                                            | `ROUTES` in `app/src/app.ts`, `app/schema/openapi.yaml`, the method in `stateless-stack.ts` and [api.md](api.md). A route without a token must be a mock integration.                                                                                                                                                                                                       |
+| an error code                                                                      | `ErrorCode` in `app/src/lib/errors.ts`, the enum in `openapi.yaml`, `GATEWAY_ERRORS` in `stateless-stack.ts` if API Gateway can return it, and [api.md](api.md#errors)                                                                                                                                                                                                      |
+| a limit per request: question length, history, passages or answer tokens           | keep `ANSWER_HOLD_USD` (`app/src/services/budget.ts`) above the most an answer can then cost, and update `openapi.yaml` and [api.md](api.md#limits). `/chat`'s question stays within the 1,000 characters the grounding check reads                                                                                                                                         |
+| a log `outcome`                                                                    | the metric filters in `stateless-stack.ts`, and the query in [runbook.md](runbook.md#an-alarm-fired)                                                                                                                                                                                                                                                                        |
+| the audit index                                                                    | `AUDIT_INDEX` in both `app/src/aws/dynamodb.ts` and `infrastructure/stage/constants.ts`. Deploy the stateful stack, and wait until a new index is `ACTIVE`, before the stateless stack that queries it.                                                                                                                                                                     |
+| the guardrail's policies                                                           | the policy table in [guardrail.md](guardrail.md#what-it-checks), and follow [its steps](guardrail.md#change-the-guardrail): stateful first, then the stateless stack, the tests, and deleting old versions                                                                                                                                                                  |
+| the knowledge base or its data source                                              | check the stateful diff for a replacement: a new knowledge base starts empty, so start an ingestion job after the deploy                                                                                                                                                                                                                                                    |
+| a calling app                                                                      | its client's name in `ALLOWED_CLIENTS` and its hosts in `DOCS_ORIGINS` or `PORTAL_ORIGINS` (`infrastructure/stage/config.ts`), and its ID under `/orcasonar/<stage>/cognito/client_ids/`, which `umccr/infrastructure-unimelb`'s `umccr-intelligence/orcasonar-<stage>` writes. Its Content-Security-Policy must allow the stage's API host, such as `orcasonar.ccgcm.dev`. |
+| the account, or the name of a parameter the platform writes                        | `infrastructure/shared/platform.ts` (`ACCOUNTS`, `platformParameters`), and the `umccr-intelligence/orcasonar-<stage>` unit in `umccr/infrastructure-unimelb`                                                                                                                                                                                                               |
+| a docs host                                                                        | `DOCS_ORIGINS` here, in step with the docs site's hosts in `umccr/frontend-unimelb`                                                                                                                                                                                                                                                                                         |
+| the API's hostname (`/orcasonar/<stage>/hostname`) or base path (`API_BASE_PATH`)  | `SONAR_API_URLS` in `umccr/frontend-unimelb`'s `lib/docs/infra/config.ts`, which the chat panel and its Content-Security-Policy use, and the hostname and its certificate in `umccr-intelligence/orcasonar-<stage>`                                                                                                                                                         |
+| a stage stack's name (`stageStackName`)                                            | nothing else, but only before the first deploy: renaming the stateful stack creates a new, empty knowledge base and new buckets, and the pipelines take over the stacks by name                                                                                                                                                                                             |
+| `/orcasonar/<stage>/ingest-bucket-name`, the `docs/` prefix or the export's layout | `scripts/ingest-docs.sh`, which `make ingest-dev` runs                                                                                                                                                                                                                                                                                                                      |
+| a docs site, or its slug                                                           | `site_source` in `scripts/ingest-docs.sh`, in step with `umccr/frontend-unimelb`'s `lib/docs/infra/sites.ts`                                                                                                                                                                                                                                                                |
+| a pipeline's push filters                                                          | keep each list to 8 patterns, CodePipeline's limit (`MAX_TRIGGER_FILE_PATHS`); the pipeline construct refuses more                                                                                                                                                                                                                                                          |
+| the Swagger UI version                                                             | both of its hashes in `api-docs.ts`, with the command in the comment there                                                                                                                                                                                                                                                                                                  |
 
 ## Deliberate, though it can look wrong
 
 Each of these has a reason. Check it before changing one.
 
-| What                                                                                                                   | Why                                                                                                                                                                                 |
-| ---------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| The two default gateway responses keep the construct IDs they had before they had bodies.                              | CloudFormation updates them in place; replacing one would reset it to API Gateway's default.                                                                                        |
-| The `docs` data source has no `metadataFilesPrefix`.                                                                   | With one, the connector looks for `<prefix><document key>.metadata.json`: `docs/` sent it to `docs/docs/…`, so citations lost their titles and links, and no `site` filter matched. |
-| The data source names `bucketOwnerAccountId`, for a bucket in its own account.                                         | The connector refuses a null value, although its documentation says it is needed only for a bucket in another account.                                                              |
-| `ConverseStream` gets no `temperature` or other sampling parameter.                                                    | Claude Sonnet 5 refuses `temperature` as deprecated; the prompt and the grounding check keep answers to the passages.                                                               |
-| Four common rules only count: `GenericLFI_BODY`, `GenericRFI_BODY`, `CrossSiteScripting_BODY`, `EC2MetaDataSSRF_BODY`. | They blocked questions about `../` links, HTML and internal addresses in dev (2026-10-21). A question is text for the model, never a path, page or address the API opens.           |
-| The chat role has no AWS Marketplace permissions.                                                                      | A service role must not accept licence terms or start billing for UMCCR; an administrator accepts each model's agreement by hand.                                                   |
-| `/health` is a mock integration, not a function.                                                                       | Security Hub flagged a function reachable through API Gateway without authorisation.                                                                                                |
-| The authorizer allows every route of the stage.                                                                        | API Gateway caches its answer five minutes per token, not per route.                                                                                                                |
-| A REST API, not the HTTP API the OrcaBus services use.                                                                 | HTTP APIs cannot stream, and stop at 30 seconds.                                                                                                                                    |
-| The functions run outside a VPC.                                                                                       | They call only AWS APIs; Bedrock VPC endpoints would cost about $35 to $40 a month, nearly doubling the budget, so they wait for a security review that asks.                       |
-| Prod's data is `RETAIN_ON_UPDATE_OR_DELETE`, not `RETAIN`.                                                             | After a failed first create, a kept resource would be an orphan, and its fixed name, such as the table's or the key alias, would block the retry.                                   |
-| `/chat` takes a question of 1,000 characters, `/search` one of 2,000.                                                  | The guardrail's grounding check refuses a longer query ([guardrail.md](guardrail.md#limits-and-cost)); Search has no guardrail.                                                     |
-| Replaced guardrail versions are kept.                                                                                  | Running functions use the old version until they read the new one, and the stateless stack names it as their fallback until its next deploy.                                        |
-| Spend is read with three consistent `GetItem` calls, not one batch.                                                    | A throttled batch can come back without some counters, which would read as nothing spent.                                                                                           |
-| `/documents/{id}` does not decode its ID.                                                                              | Hono has decoded it already; decoding it again would change or refuse IDs that contain `%`.                                                                                         |
-| The budget backstop filters on `Amazon Bedrock`; `ALERT_EMAILS` is empty; `MIN_SCORE` is 0.                            | Open items waiting on a check or a decision, not oversights: [project.md](project.md#open-items).                                                                                   |
+| What                                                                                                                                                            | Why                                                                                                                                                                                                                      |
+| --------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| The two default gateway responses keep the construct IDs they had before they had bodies.                                                                       | CloudFormation updates them in place; replacing one would reset it to API Gateway's default.                                                                                                                             |
+| The `docs` data source has no `metadataFilesPrefix`.                                                                                                            | With one, the connector looks for `<prefix><document key>.metadata.json`: `docs/` sent it to `docs/docs/…`, so citations lost their titles and links, and no `site` filter matched.                                      |
+| The data source names `bucketOwnerAccountId`, for a bucket in its own account.                                                                                  | The connector refuses a null value, although its documentation says it is needed only for a bucket in another account.                                                                                                   |
+| `ConverseStream` gets no `temperature` or other sampling parameter.                                                                                             | Claude Sonnet 5 refuses `temperature` as deprecated; the prompt and the grounding check keep answers to the passages.                                                                                                    |
+| Four common rules only count: `GenericLFI_BODY`, `GenericRFI_BODY`, `CrossSiteScripting_BODY`, `EC2MetaDataSSRF_BODY`.                                          | They blocked questions about `../` links, HTML and internal addresses in dev (2026-10-21). A question is text for the model, never a path, page or address the API opens.                                                |
+| The chat role has no AWS Marketplace permissions.                                                                                                               | A service role must not accept licence terms or start billing for UniMelb; an administrator accepts each model's agreement by hand.                                                                                      |
+| Every name that must be unique in the account carries the stage: `Dev-…` stacks, `/orcasonar/dev/`, `alias/orcasonar-dev`, `OrcaSonarApi-dev`, `OrcaSonar/dev`. | Both stages run in `umccr-intelligence-prod`. The metric filters publish without dimensions, so two stages in one namespace would add into the same metrics, and each stage's alarms would fire on the other's failures. |
+| `/health` is a mock integration, not a function.                                                                                                                | Security Hub flagged a function reachable through API Gateway without authorisation.                                                                                                                                     |
+| The authorizer allows every route of the stage.                                                                                                                 | API Gateway caches its answer five minutes per token, not per route.                                                                                                                                                     |
+| A REST API, not the HTTP API the OrcaBus services use.                                                                                                          | HTTP APIs cannot stream, and stop at 30 seconds.                                                                                                                                                                         |
+| The functions run outside a VPC.                                                                                                                                | They call only AWS APIs; Bedrock VPC endpoints would cost about $35 to $40 a month, nearly doubling the budget, so they wait for a security review that asks.                                                            |
+| Prod's data is `RETAIN_ON_UPDATE_OR_DELETE`, not `RETAIN`.                                                                                                      | After a failed first create, a kept resource would be an orphan, and its fixed name, such as the table's or the key alias, would block the retry.                                                                        |
+| `/chat` takes a question of 1,000 characters, `/search` one of 2,000.                                                                                           | The guardrail's grounding check refuses a longer query ([guardrail.md](guardrail.md#limits-and-cost)); Search has no guardrail.                                                                                          |
+| Replaced guardrail versions are kept.                                                                                                                           | Running functions use the old version until they read the new one, and the stateless stack names it as their fallback until its next deploy.                                                                             |
+| Spend is read with three consistent `GetItem` calls, not one batch.                                                                                             | A throttled batch can come back without some counters, which would read as nothing spent.                                                                                                                                |
+| `/documents/{id}` does not decode its ID.                                                                                                                       | Hono has decoded it already; decoding it again would change or refuse IDs that contain `%`.                                                                                                                              |
+| The budget backstop filters on `Amazon Bedrock`; `ALERT_EMAILS` is empty and no stage names an alerts topic; `MIN_SCORE` is 0.                                  | Open items waiting on a check or a decision, not oversights: [project.md](project.md#open-items).                                                                                                                        |

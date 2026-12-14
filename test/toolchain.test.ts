@@ -75,8 +75,8 @@ describe.each([
   test(`deploys ${stackId} to the intelligence account, under each stage's name, tagged as OrcaSonar`, () => {
     const calls = jest.mocked(StageStack).mock.calls;
     expect(calls.map(([, , props]) => props.stackName).sort()).toEqual([
-      `dev-${stackId}`,
-      `prod-${stackId}`,
+      `Dev-${stackId}`,
+      `Prod-${stackId}`,
     ]);
     for (const [, , props] of calls) {
       expect(props.env?.account).toBe(ACCOUNTS.intelligence.account);

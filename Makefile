@@ -2,7 +2,7 @@
 
 PNPM ?= pnpm
 
-.PHONY: install check check-all fix audit-fix test test-all dev cdk-list cdk-synth clean
+.PHONY: install check check-all fix audit-fix test test-all dev cdk-list cdk-synth ingest-dev clean
 
 # The pnpm workspace, app included, and the git hook that runs the pre-commit hooks on each commit, with their
 # environments, so a first commit has nothing to download.
@@ -42,13 +42,30 @@ test-all: test
 dev:
 	@(cd app && $(PNPM) dev)
 
+# The stage stacks deployed by hand (`pnpm cdk-stage`), then the two pipelines (`pnpm cdk-stateful`, `cdk-stateless`).
 cdk-list:
+	@$(PNPM) cdk-stage list
 	@$(PNPM) cdk-stateful list
 	@$(PNPM) cdk-stateless list
 
 cdk-synth:
+	@$(PNPM) cdk-stage synth --quiet
 	@$(PNPM) cdk-stateful synth --quiet
 	@$(PNPM) cdk-stateless synth --quiet
+
+# Export the docs sites from their local checkouts (committed HEAD) with the local docs-toolkit, and upload them to dev's
+# ingest bucket; the stack's schedule then starts an ingestion job within 15 minutes. Deploy Dev/OrcaSonarStatefulStack
+# first. See scripts/ingest-docs.sh and docs/deploy.md.
+#   make ingest-dev                               every site
+#   make ingest-dev SITES=platform                one site
+#   make ingest-dev DRY_RUN=1                     export, then list what would change, uploading nothing
+#   make ingest-dev BUILD_ONLY=1                  export and check only, with no AWS call
+#   make ingest-dev DOCS_NODE="$$(nvm which 24)"  when node is not 24.12 or later
+ingest-dev:
+	@SITES="$(SITES)" DRY_RUN="$(DRY_RUN)" ALLOW_MASS_DELETE="$(ALLOW_MASS_DELETE)" BUILD_ONLY="$(BUILD_ONLY)" \
+	  DOCS_NODE="$(DOCS_NODE)" DOCS_TOOLKIT_DIR="$(DOCS_TOOLKIT_DIR)" PLATFORM_DIR="$(PLATFORM_DIR)" \
+	  KNOWLEDGEBASE_DIR="$(KNOWLEDGEBASE_DIR)" ORCASONAR_DIR="$(ORCASONAR_DIR)" INGEST_BUCKET="$(INGEST_BUCKET)" \
+	  AWS_PROFILE="$(AWS_PROFILE)" bash scripts/ingest-docs.sh dev
 
 clean:
 	@rm -rf cdk.out

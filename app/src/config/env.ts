@@ -18,7 +18,10 @@ const schema = z.object({
   CALLER_DAILY_USD: z.coerce.number().positive().default(1),
   MIN_SCORE: z.coerce.number().min(0).default(0),
   CORS_ALLOW_ORIGINS: z.string().default(''),
-  /** The Cognito group whose members may read the audit log, or `*` for every caller; only the audit function has it. */
+  /**
+   * The Cognito groups whose members may read the audit log, comma-separated, such as `admin,devs`, or `*` for every
+   * caller; only the audit function has it.
+   */
   AUDIT_GROUP: z.string().min(1).optional(),
 });
 

@@ -1,15 +1,22 @@
 # Runbook
 
-Operating OrcaSonar. Deploying it is in [deploy.md](deploy.md): changes are pull requests that the two pipelines
-deploy to beta, then to prod after approval.
+Operating OrcaSonar, in UniMelb's `umccr-intelligence-prod` account. Deploying it is in [deploy.md](deploy.md):
+changes are pull requests, deployed to dev by hand once merged, until the pipelines exist. The examples are dev's: its
+parameters are under `/orcasonar/dev/` and its API is at `https://orcasonar.ccgcm.dev/api/v1`.
 
 ## An alarm fired
 
-Only `MonthlyBudgetNearlySpentAlarm` and `CallerCapSpentAlarm` tell anyone: AWS Chatbot posts them to the account's
-alerts Slack channel (SNS topic `AwsChatBotTopic-alerts`, `alerts-dev` or `alerts-prod`) as they fire, and says nothing
-as they clear. The others notify no one: their state is in the CloudWatch console, and the logs below, and the audit
-log for answers, say what failed. In the stage account, an alarm's name starts with `UMCCR-OrcaSonarStatelessStack-`
-and the alarm's name below.
+Only `MonthlyBudgetNearlySpentAlarm` and `CallerCapSpentAlarm` can tell anyone: they publish to the stage's alerts
+topic, which AWS Chatbot posts to the stage's Slack channel (`alert-dev` or `alert-prod`), as they fire, and say
+nothing as they clear. **No stage has that topic yet** ([alerts](deploy.md#alerts)), so until the pipelines and their
+Slack channels exist, every alarm only changes state in CloudWatch: look there. The others never notify anyone: the
+logs below, and the audit log for answers, say what failed. An alarm's name starts with the stack's,
+`Dev-OrcaSonarStatelessStack-`, then the alarm's name below. Those in `ALARM` now:
+
+```sh
+aws cloudwatch describe-alarms --alarm-name-prefix Dev-OrcaSonarStatelessStack --state-value ALARM \
+  --query 'MetricAlarms[].[AlarmName, StateReason]' --output table
+```
 
 | Alarm                                                                 | What it means                                                                                                                                                          | Where to look                                                                                                                                                                                                               |
 | --------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -57,13 +64,14 @@ Answers go on: the limits only warn. Two limits are watched:
 
 - **A caller's daily cap**, $1 (`CALLER_DAILY_USD`). Use varies by reader and by day, so going over it is often fine.
 - **95% of the month's budget** (`MONTHLY_WARNING_SHARE` of `MONTHLY_BUDGET_USD`: $47.50 of $50 in prod, $9.50 of $10
-  in beta). At 100%, the AWS Budgets backstop stops answers for everyone until the next month.
+  in dev). At 100%, the AWS Budgets backstop stops answers for everyone until the next month. It counts the whole
+  account's Bedrock spend, which both stages share once prod exists.
 
 The first answer asked once a caller's spend has reached the cap (`limit` `caller`, once a day for each caller), or
 once the month's has reached its warning level (`limit` `month`, once a month), is logged by the chat function as
 `over-limit`, with what was spent (`spentUsd`) and the limit (`limitUsd`), and `CallerCapSpentAlarm` or
-`MonthlyBudgetNearlySpentAlarm` posts to the alerts Slack channel. Each returns to OK on its own five minutes later,
-without a post, ready for the next. On the chat function's log group:
+`MonthlyBudgetNearlySpentAlarm` goes to `ALARM`, and posts to the stage's Slack channel once it has one. Each returns to
+OK on its own five minutes later, without a post, ready for the next. On the chat function's log group:
 
 ```text
 fields @timestamp, limit, caller, spentUsd, limitUsd, exchangeId
@@ -87,13 +95,13 @@ fields @timestamp, limit, caller, spentUsd, limitUsd, exchangeId
 When answers failed because of a fault of ours and kept their holds, lower what they count, so that the month's spend,
 and the warnings, are right.
 
-Spend lives in the Sonar table (`/orcasonar/table-name`) under `pk` `spend`, each item with its `usd`:
+Spend lives in the Sonar table (`/orcasonar/<stage>/table-name`) under `pk` `spend`, each item with its `usd`:
 `caller#<sub>#<date>` for one caller's day and `month#<month>` for the month's, with dates in Melbourne. Each has
 `overAt` once its warning was logged. A reader's `sub` is the `caller` in the chat function's log lines. Lower both by
 the same amount in one transaction, so they still agree:
 
 ```sh
-TABLE=$(aws ssm get-parameter --name /orcasonar/table-name --query Parameter.Value --output text)
+TABLE=$(aws ssm get-parameter --name /orcasonar/dev/table-name --query Parameter.Value --output text)
 USD=0.30   # what to give back
 item() { printf '{"Update":{"TableName":"%s","Key":{"pk":{"S":"spend"},"sk":{"S":"%s"}},"UpdateExpression":"ADD #usd :usd","ExpressionAttributeNames":{"#usd":"usd"},"ExpressionAttributeValues":{":usd":{"N":"-%s"}}}}' "$TABLE" "$1" "$USD"; }
 aws dynamodb transact-write-items --transact-items \
@@ -102,30 +110,35 @@ aws dynamodb transact-write-items --transact-items \
 
 ## Move to another Claude model
 
-For example, from Claude Haiku 4.5 to Claude Haiku 5.5. Each model needs its own Marketplace agreement in every stage
-account, which the stacks cannot accept, so do that first: otherwise every answer fails once the change deploys.
+For example, from Claude Haiku 4.5 to Claude Haiku 5.5. Each model needs its own Marketplace agreement in the
+account, which the stacks cannot accept, so do that first: otherwise every answer fails once the change deploys. Both
+stages share `umccr-intelligence-prod`, so one agreement serves both.
 
 1. Check the model has an active Australian profile:
    `aws bedrock list-inference-profiles --query "inferenceProfileSummaries[?starts_with(inferenceProfileId, 'au.anthropic')].inferenceProfileId"`.
-2. Accept its agreement in dev and prod, following [the manual steps](deploy.md#accepting-the-manual-steps) with its
-   model ID: the profile ID without `au.`, for example `anthropic.claude-haiku-5-5`.
+2. Accept its agreement, following [the manual steps](deploy.md#accepting-the-manual-steps) with its model ID: the
+   profile ID without `au.`, for example `anthropic.claude-haiku-5-5`.
 3. In `infrastructure/stage/config.ts`, add the profile to `ALLOWED_MODEL_IDS`, and set `ANSWER_MODEL_ID` if it should
    answer. The chat role's permissions follow `ALLOWED_MODEL_IDS`.
 4. Add its rates to `app/src/services/pricing.ts`, in US dollars per million tokens at the Australian profile's
    prices, so that the budget counts it.
 5. Before it answers readers, compare it with the current model on the evaluation set in `eval-set/`.
-6. Merge. The stateless pipeline deploys it to beta, and to prod after approval.
+6. Merge, then deploy the stateless stack to dev by hand ([later deploys](deploy.md#later-deploys)). Once the
+   pipelines exist, the stateless pipeline deploys it.
 
 ## The index is stale
 
 - Check the ingestion jobs: `aws bedrock-agent list-ingestion-jobs --knowledge-base-id <id> --data-source-id <id>`.
-  The IDs are in SSM under `/orcasonar/`.
+  The IDs are in SSM under `/orcasonar/<stage>/`, as `knowledge-base-id` and `data-source-id`.
 - Check the `IngestRunFunction` logs: `started`, `job-running`, `job-complete` with the job's counts (and `reasons`
   when pages failed), `job-failed` with the job's failure reasons, or errors. The index stays marked stale until a job
   completes, so the next run starts another job; a failure that repeats, such as missing permissions, needs fixing at
   its cause.
 - To force a job: `aws bedrock-agent start-ingestion-job --knowledge-base-id <id> --data-source-id <id>`. The
   scheduler waits for it, then starts one of its own if the index is still marked stale.
+- If the documents themselves are old, upload them again with `make ingest-dev`
+  ([documents](deploy.md#step-5-documents)): it exports each site's committed `HEAD` from its local checkout, so pull
+  the checkouts first.
 
 ## Sources have no titles, or "This site only" finds nothing
 
@@ -156,26 +169,29 @@ Follow [guardrail.md](guardrail.md#change-the-guardrail).
 ## Remove a site's documents
 
 When a site is unregistered or must not be quoted any more, delete its documents and their versions under
-`docs/<slug>/` in the ingest bucket. The next ingestion job removes them from the index.
+`docs/<slug>/` in the ingest bucket. The next ingestion job removes them from the index. `make ingest-dev` writes only
+the prefixes of the sites it exports, so it never puts them back once the site is out of its `SITES`.
 
 ## Read the records
 
 Records are under `records/date=YYYY-MM-DD/` and feedback under `feedback/` in the records bucket, whose name is in
-`/orcasonar/records-bucket-name`. Only the platform team should have read access. Copy examples for the evaluation
+`/orcasonar/<stage>/records-bucket-name`. Only the platform team should have read access. Copy examples for the evaluation
 set into `eval-set/` without the `callerId` field.
 
 ## Read the audit log
 
-Who may read it is in [api.md](api.md#the-audit-log). To let someone read prod's, add them to the `admin` group in
-the `data-portal-prod` user pool; their next ID token carries it, within the hour.
+Who may read it is in [api.md](api.md#the-audit-log): a member of any group in the stage's `AUDIT_GROUP`, `admin` or
+`devs` in dev and `admin` in prod (`infrastructure/stage/config.ts`). The groups in a reader's ID token come from the
+pool's pre-token Lambda, which fills them from `umccr/infrastructure-unimelb`'s `auth-master-users-and-groups.hcl`. To
+let someone read it, add them to one of those groups there; their next ID token carries it once the change is applied.
 
-To call it, sign in on the stage's docs site, open the chat panel once, and copy the panel's current token in the
-browser console with `copy(await umccrDocsAuth.getIdToken())`; it lasts an hour. Use it in Swagger UI at
-`/schema/swagger-ui/` (**Authorize**, the token alone, without `Bearer`) or with curl:
+To call it, sign in on the stage's docs site, `https://docs.ccgcm.dev/` for dev, open the chat panel once, and copy the
+panel's current token in the browser console with `copy(await umccrDocsAuth.getIdToken())`; it lasts an hour. Use it
+in Swagger UI at `/schema/swagger-ui/` (**Authorize**, the token alone, without `Bearer`) or with curl:
 
 ```sh
-curl -H "Authorization: Bearer $TOKEN" 'https://sonar.prod.umccr.org/api/v1/audit/usage'
-curl -H "Authorization: Bearer $TOKEN" 'https://sonar.prod.umccr.org/api/v1/audit/exchanges?outcome=failed'
+curl -H "Authorization: Bearer $TOKEN" 'https://orcasonar.ccgcm.dev/api/v1/audit/usage'
+curl -H "Authorization: Bearer $TOKEN" 'https://orcasonar.ccgcm.dev/api/v1/audit/exchanges?outcome=failed'
 ```
 
 Each read is logged by the audit function as `outcome` `audit-read`, with the reader's `sub` as `viewer`: those lines

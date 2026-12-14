@@ -34,8 +34,8 @@ describe('stage stacks deployed by hand', () => {
       'Dev/OrcaSonarStatelessStack',
     ]);
     expect([stateful.stackName, stateless.stackName]).toEqual([
-      'dev-OrcaSonarStatefulStack',
-      'dev-OrcaSonarStatelessStack',
+      'Dev-OrcaSonarStatefulStack',
+      'Dev-OrcaSonarStatelessStack',
     ]);
     expect([stateful.account, stateless.account]).toEqual([
       ACCOUNTS.intelligence.account,

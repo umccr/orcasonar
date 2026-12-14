@@ -8,10 +8,10 @@ What OrcaSonar is for, who uses it, what release 1 covers, where it stands and w
 OrcaBus runs the pipelines and workflows, OrcaHouse holds the data, and OrcaSonar finds the knowledge and
 documentation behind them.
 
-Release 1 answers questions about UMCCR's documentation in the chat panel on [docs.umccr.org](https://docs.umccr.org)
-and in OrcaUI. A signed-in reader asks, and Claude writes a short answer from the matching passages, with numbered
-citations that link to their pages. Search returns the passages without a model. Both go through one API,
-`https://sonar.<stage>.umccr.org/api/v1` ([api.md](api.md)).
+Release 1 answers questions about UMCCR's documentation in the chat panel on [docs.ccgcm.dev](https://docs.ccgcm.dev)
+and in the portal's apps on portal.ccgcm.dev. A signed-in reader asks, and Claude writes a short answer from the
+matching passages, with numbered citations that link to their pages. Search returns the passages without a model. Both
+go through one API, `https://orcasonar.ccgcm.dev/api/v1` in dev ([api.md](api.md)).
 
 OrcaSonar answers only from what it has indexed: when retrieval finds nothing, it says so and calls no model. A
 [guardrail](guardrail.md) refuses medical advice about a person and requests for personal data about patients, and its grounding
@@ -19,34 +19,35 @@ check flags answers the passages do not support.
 
 ## Who uses it
 
-| Who                       | How                                                                                                                                        |
-| ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| Readers of docs.umccr.org | Signed in through the `data-portal-<stage>` Cognito pool; the chat panel sends their ID token. Each has a daily cap and their own history. |
-| OrcaUI users              | The same pool, through OrcaUI's app client, on portal.umccr.org and orcaui.umccr.org.                                                      |
-| The docs platform         | Each site's publish step exports its pages, with a metadata file each, into the ingest bucket as `docs-publisher`, the only writer.        |
-| The platform team         | Deploys OrcaSonar, answers its alarms, holds its budget, reads the audit log and reviews the records weekly for the evaluation set.        |
+| Who                       | How                                                                                                                                                                            |
+| ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Readers of docs.ccgcm.dev | Signed in through the `ccgcm-auth-<stage>` Cognito pool; the chat panel sends their ID token from the `ccgcm-docs-<stage>` client. Each has a daily cap and their own history. |
+| Portal users              | The same pool, through the `ccgcm-portal-<stage>` client, on portal.ccgcm.dev.                                                                                                 |
+| An account administrator  | Runs `make ingest-dev`, which exports each site's pages, with a metadata file each, into the ingest bucket, the only writer.                                                   |
+| The platform team         | Deploys OrcaSonar, answers its alarms, holds its budget, reads the audit log and reviews the records weekly for the evaluation set.                                            |
 
 ## Release 1, and what comes later
 
-|           | Release 1                                                                                                         | Later, when someone needs it                                                                   |
-| --------- | ----------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
-| Callers   | the docs chat panel and OrcaUI; in beta, also the `localhost` client for portal apps run locally                  | other portal apps, a machine client, AgentCore Gateway offering the API to agents as MCP tools |
-| Sources   | the documentation docs.umccr.org exports, in one data source, `docs`                                              | OrcaBus API docs, OrcaHouse schemas, OrcaBus APIs, each with its own access rules              |
-| Modes     | Ask, answered by Claude; Search, passages without a model                                                         | Plan: Claude with agentic retrieval, at about three times the cost of Ask                      |
-| Endpoints | `/chat`, `/chat/history`, `/search`, `/documents/{id}`, `/feedback`, `/audit/*`; `/health` and the API docs, open | `/sources`, what is indexed; `/usage`, the caller's spend today against the cap                |
-| Watching  | alarms in CloudWatch, spend over a limit on the alerts Slack channel, and the AWS Budgets backstop                | a Synthetics canary                                                                            |
+|           | Release 1                                                                                                                  | Later, when someone needs it                                                      |
+| --------- | -------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
+| Callers   | the docs chat panel and the portal's apps; in dev, also portal apps run on a developer's machine                           | a machine client, AgentCore Gateway offering the API to agents as MCP tools       |
+| Sources   | the docs sites' pages, exported by `make ingest-dev`, in one data source, `docs`                                           | OrcaBus API docs, OrcaHouse schemas, OrcaBus APIs, each with its own access rules |
+| Modes     | Ask, answered by Claude; Search, passages without a model                                                                  | Plan: Claude with agentic retrieval, at about three times the cost of Ask         |
+| Endpoints | `/chat`, `/chat/history`, `/search`, `/documents/{id}`, `/feedback`, `/audit/*`; `/health` and the API docs, open          | `/sources`, what is indexed; `/usage`, the caller's spend today against the cap   |
+| Watching  | alarms in CloudWatch, spend over a limit on the stage's alerts Slack channel once it has one, and the AWS Budgets backstop | a Synthetics canary                                                               |
 
 ## Where it fits
 
-| Repository                        | What OrcaSonar takes from it, or gives it                                                                                                                                                           |
-| --------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `umccr/docs-platform`             | The publish steps and the `docs-publisher` role. Its [ADR-0007](https://github.com/umccr/docs-platform/blob/main/docs/design/adr/0007-chat-through-orcasonar.md) chose to answer through OrcaSonar. |
-| `umccr/docs-toolkit`              | The chat panel (`src/umccr_docs/theme/assets/umccr/umccr.js`) and `export-kb`, which writes the documents and their metadata.                                                                       |
-| `umccr/infrastructure`            | The Cognito user pool and its app clients (`cognito_aai`), and each account's CDK bootstrap (`scripts/aws_bootstrap`).                                                                              |
-| `OrcaBus/platform-cdk-constructs` | UMCCR's accounts, shared SSM names and OrcaUI's hosts, copied from 1.9.11 into `infrastructure/shared/platform.ts` and followed by hand; the pipeline construct is adapted from it.                 |
+| Repository                        | What OrcaSonar takes from it, or gives it                                                                                                                                                                                                                   |
+| --------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `umccr/infrastructure-unimelb`    | The account; `umccr-intelligence/orcasonar-<stage>`, which writes the hostname, certificate, DNS zone and its delegation role, and the Cognito pool and clients under `/orcasonar/<stage>/`; the Cognito pools, and the groups their pre-token Lambda adds. |
+| `umccr/frontend-unimelb`          | docs.ccgcm.dev and portal.ccgcm.dev: the API URL the chat panel calls (`SONAR_API_URLS`), and `make publish-dev`, which publishes the docs sites that `make ingest-dev` indexes.                                                                            |
+| `umccr/docs-toolkit`              | The chat panel (`src/components/Chat.astro`, `src/scripts/chat/`) and `export-kb`, which writes the documents and their metadata.                                                                                                                           |
+| `umccr/docs-platform`             | Its [ADR-0007](https://github.com/umccr/docs-platform/blob/main/docs/design/adr/0007-chat-through-orcasonar.md) chose to answer through OrcaSonar. Its publish steps feed only the earlier deployment, until docs.umccr.org is retired.                     |
+| `OrcaBus/platform-cdk-constructs` | The pipeline construct is adapted from its `DeploymentStackPipeline`.                                                                                                                                                                                       |
 
-The interfaces with docs.umccr.org are in the [README](../README.md#contract-with-docsumccrorg), and what must change
-in both repositories at once is in [tech.md](tech.md#change-these-together).
+The interfaces with the docs sites are in the [README](../README.md#contract-with-the-docs-sites), and what must change
+in more than one repository at once is in [tech.md](tech.md#change-these-together).
 
 ## Principles
 
@@ -58,26 +59,30 @@ Every change keeps to these; [design.md](design.md) has the reasons.
 2. **No code of ours runs without a valid token.** WAF filters first, API Gateway answers the open routes itself, and
    every route that reaches a function needs the authorizer. A stack test fails if an open route reaches a Lambda.
 3. **Answers come from the documentation, with their sources.** No passages means no model call.
-4. **The budget counts dollars, not questions.** $50 a month in prod and $10 in beta, with a cap of $1 a day per
+4. **The budget counts dollars, not questions.** $50 a month in prod and $10 in dev, with a cap of $1 a day per
    caller and per-request limits that keep any answer under about 8 cents. Going over the cap, or past 95% of the
-   month's budget, warns the team on Slack and never refuses an answer; AWS Budgets is the only hard stop, and
-   Search keeps working when it stops answers.
+   month's budget, raises an alarm, which warns the team on Slack once the stage has its alerts channel, and never
+   refuses an answer; AWS Budgets is the only hard stop, and Search keeps working when it stops answers.
 5. **Questions are kept 30 days, and never logged.** Logs hold the caller's `sub` and the outcome, never the question,
    the answer or the email. The audit log keeps the email for the audit group only.
 6. **The data outlives the API.** The stateful stack holds the key, buckets, table, knowledge base and guardrail; the
    stateless stack holds everything else and can be replaced without touching them.
-7. **People make the decisions that bind UMCCR.** Model licence terms, Bedrock's data-retention mode and who hears the
+7. **People make the decisions that bind UniMelb.** Model licence terms, Bedrock's data-retention mode and who hears the
    alerts are decided by an administrator or the team, never by a deploy; the chat role has no AWS Marketplace
    permissions.
 
 ## Stages
 
-| Stage | Account | API                                   | Docs hosts that call it                 | Month's budget |
-| ----- | ------- | ------------------------------------- | --------------------------------------- | -------------- |
-| beta  | dev     | `https://sonar.dev.umccr.org/api/v1`  | `docs.dev.umccr.org`                    | $10            |
-| prod  | prod    | `https://sonar.prod.umccr.org/api/v1` | `docs.umccr.org`, `docs.prod.umccr.org` | $50            |
+| Stage | API                                                    | Hosts that call it                   | Month's budget |
+| ----- | ------------------------------------------------------ | ------------------------------------ | -------------- |
+| dev   | `https://orcasonar.ccgcm.dev/api/v1`                   | `docs.ccgcm.dev`, `portal.ccgcm.dev` | $10            |
+| prod  | `https://orcasonar.ccgcm.org/api/v1`, not deployed yet | `docs.ccgcm.org`, `portal.ccgcm.org` | $50            |
 
-Each stack's pipeline deploys to beta, then to prod after approval ([deploy.md](deploy.md)). There is no stg stage.
+Both stages run in UniMelb's `umccr-intelligence-prod` account, so every name there that must be unique carries the
+stage. Until the pipelines are deployed, which waits for the account's GitHub connection and Slack channels, the stage
+stacks are deployed by hand with `pnpm cdk-stage` ([deploy.md](deploy.md)); the pipelines then take over the same
+stacks, deploying to dev, then to prod after approval. Prod waits for the `ccgcm-auth-prod` pool and a DNS zone for
+`orcasonar.ccgcm.org`.
 
 ## Where it stands
 
@@ -91,29 +96,33 @@ Each stack's pipeline deploys to beta, then to prod after approval ([deploy.md](
 | 2026-10-29 | The audit log API (#3); OrcaUI as a caller, with UMCCR's platform names copied into this repository (#4).                                                              |
 | 2026-10-30 | `docs/` published at docs.umccr.org/orcasonar/ (#5).                                                                                                                   |
 | 2026-11-12 | Readers' chat history, audit conversations, and the `localhost` client in beta (#6).                                                                                   |
+| 2026-11-19 | Prod deployed in UMCCR's prod account, at `sonar.prod.umccr.org`, for pilot users on docs.umccr.org.                                                                   |
 
-The accounts were last checked on 2026-10-21, before the merge to `main`. dev (beta) had both stage stacks, deployed
-by hand from the branch, and answered; prod had nothing deployed, and Claude Sonnet 5's agreement was not accepted.
-Each merge since starts the pipelines, so check both accounts before relying on this. Next is the first deploy to
-prod, for pilot users ([deploy.md](deploy.md#step-7-prod)), with the open items below first or soon after.
+In `umccr-intelligence-prod`, checked read-only on 2026-12-14, nothing was deployed yet, not even the CDK bootstrap,
+and the Claude agreements were not accepted. Next is dev, deployed by hand ([deploy.md](deploy.md)), then the
+pipelines, then prod. The earlier deployment in UMCCR's accounts keeps serving docs.umccr.org from
+`sonar.prod.umccr.org` until prod is live here, and is then retired; its beta and its pipelines go once the move
+merges.
 
 ## Open items
 
 [architecture.md](architecture.md#open-items) has the details.
 
-| Open item                                                                                                                            | Where it is decided                                            |
-| ------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------- |
-| An administrator accepts the Claude model agreements in prod. Until then every answer fails; search works.                           | [deploy.md](deploy.md#model-access)                            |
-| A team address or the Slack channel hears the AWS Budgets backstop's notices; nobody subscribes to the budget topic yet.             | `ALERT_EMAILS`, or AWS Chatbot ([deploy.md](deploy.md#alerts)) |
-| An organisation administrator sets Bedrock's data-retention mode to `none`, with an SCP; it is `inherit` in dev.                     | [deploy.md](deploy.md#data-retention)                          |
-| Whether the budget backstop sees Claude's cost, which AWS Marketplace bills under the model's name.                                  | the `Budget` in `stateless-stack.ts`                           |
-| `MIN_SCORE`, below which passages are left out, is tuned on real questions; unset, every passage counts.                             | the chat function's environment                                |
-| Whether the guardrail keeps masking email addresses and phone numbers in answers, the contacts the docs publish included.            | [guardrail.md](guardrail.md#open-items)                        |
-| The grounding check is confirmed to stop an answer the passages do not support.                                                      | [guardrail.md](guardrail.md#open-items)                        |
-| The chat panel's notice says administrators can review questions with the reader's email, before the audit log reaches prod readers. | `umccr/docs-toolkit`                                           |
-| Beta's audit log returns to the `admin` group before readers outside the platform team use beta.                                     | `AUDIT_GROUP` in `config.ts`                                   |
-| AWS says where the managed knowledge base's embedding and reranking models run, before anything sensitive is indexed.                | [design.md](design.md#keeping-the-data-on-our-side)            |
-| A WAF allowlist of university and VPN ranges, or VPC endpoints for Bedrock, only if a security review asks.                          | [design.md](design.md#keeping-the-data-on-our-side)            |
+| Open item                                                                                                                                                          | Where it is decided                                            |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------- |
+| An administrator accepts the Claude model agreements in `umccr-intelligence-prod`, with the account owner's go-ahead. Until then every answer fails; search works. | [deploy.md](deploy.md#model-access)                            |
+| A team address or the Slack channel hears the AWS Budgets backstop's notices; nobody subscribes to the budget topic yet.                                           | `ALERT_EMAILS`, or AWS Chatbot ([deploy.md](deploy.md#alerts)) |
+| An organisation administrator sets Bedrock's data-retention mode to `none`, with an SCP; it is `inherit` (2026-12-14).                                             | [deploy.md](deploy.md#data-retention)                          |
+| Whether the budget backstop sees Claude's cost, which AWS Marketplace bills under the model's name.                                                                | the `Budget` in `stateless-stack.ts`                           |
+| `MIN_SCORE`, below which passages are left out, is tuned on real questions; unset, every passage counts.                                                           | the chat function's environment                                |
+| Whether the guardrail keeps masking email addresses and phone numbers in answers, the contacts the docs publish included.                                          | [guardrail.md](guardrail.md#open-items)                        |
+| The grounding check is confirmed to stop an answer the passages do not support.                                                                                    | [guardrail.md](guardrail.md#open-items)                        |
+| The chat panel's notice says administrators can review questions with the reader's email, before the audit log reaches prod readers.                               | `umccr/docs-toolkit`                                           |
+| The pipelines are deployed, once the account has its GitHub connection and its `alert-dev` and `alert-prod` Slack channels.                                        | `infrastructure-unimelb`, then `infrastructure/toolchain/`     |
+| Each stage gets a budget of its own before prod: both stages' AWS Budgets backstops count the whole account's Bedrock spend.                                       | the `Budget` in `stateless-stack.ts`                           |
+| Caps and history follow the Cognito `sub`, which differs per identity provider: revisit when the clients offer Google as well as AAF.                              | the `ccgcm-auth-<stage>` pools in `infrastructure-unimelb`     |
+| AWS says where the managed knowledge base's embedding and reranking models run, before anything sensitive is indexed.                                              | [design.md](design.md#keeping-the-data-on-our-side)            |
+| A WAF allowlist of university and VPN ranges, or VPC endpoints for Bedrock, only if a security review asks.                                                        | [design.md](design.md#keeping-the-data-on-our-side)            |
 
 ## Vocabulary
 
@@ -131,6 +140,6 @@ prod, for pilot users ([deploy.md](deploy.md#step-7-prod)), with the open items 
 | hold, settle        | the $0.10 held against the budget before an answer, and replacing it with what the answer cost                     |
 | cap                 | what one caller is expected to spend in a day, $1; going over it warns the team, and refuses nothing               |
 | stale mark          | the note in the table that documents changed since the index was last brought up to date                           |
-| beta, prod          | the stages; beta runs in the dev account                                                                           |
+| dev, prod           | the stages, both in `umccr-intelligence-prod`; beta was the dev stage in UMCCR's dev account                       |
 | stateful, stateless | the two stacks in each stage: the data, and everything else                                                        |
-| alerts channel      | `AwsChatBotTopic-alerts`, each account's SNS topic that AWS Chatbot posts to Slack                                 |
+| alerts channel      | `AwsChatBotTopic-alert-<stage>`, the stage's SNS topic that AWS Chatbot posts to Slack; not created yet            |

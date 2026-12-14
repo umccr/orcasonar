@@ -1,20 +1,24 @@
 import { readFileSync } from 'fs';
 import * as path from 'path';
-import { App, Stack } from 'aws-cdk-lib';
+import { App, Environment, Stack } from 'aws-cdk-lib';
 import { Match, Template } from 'aws-cdk-lib/assertions';
 import { parse } from 'yaml';
 import { STAGE_ENVIRONMENTS } from '../infrastructure/environments';
+import { platformParameters } from '../infrastructure/shared/platform';
 import {
   DOCS_ORIGINS,
   getOrcaSonarStatefulStackProps,
   getOrcaSonarStatelessStackProps,
   OrcaSonarStage,
+  PORTAL_ORIGINS,
 } from '../infrastructure/stage/config';
 import {
   APP_ROOT,
   AUDIT_CALLER_INDEX,
   AUDIT_INDEX,
-  SSM_PARAMETERS,
+  keyAlias,
+  metricNamespace,
+  ssmParameters,
 } from '../infrastructure/stage/constants';
 import { OrcaSonarStatefulStack } from '../infrastructure/stage/stateful-stack';
 import { OrcaSonarStatelessStack } from '../infrastructure/stage/stateless-stack';
@@ -24,15 +28,19 @@ import {
   expectNoUnacknowledgedFindings,
 } from './cdk-nag-helpers';
 
-const STAGES: OrcaSonarStage[] = ['BETA', 'PROD'];
-const ENVIRONMENTS = {
-  BETA: STAGE_ENVIRONMENTS.beta,
+const STAGES: OrcaSonarStage[] = ['DEV', 'PROD'];
+const ENVIRONMENTS: Record<OrcaSonarStage, Environment> = {
+  DEV: STAGE_ENVIRONMENTS.dev,
   PROD: STAGE_ENVIRONMENTS.prod,
 };
+/** Prod's own parameters and metric namespace: the stack most tests look at is prod's. */
+const PROD = ssmParameters('prod');
+const NAMESPACE = metricNamespace('prod');
 
 // AwsSolutions findings accepted for OrcaSonar, with the reason each is acceptable.
 const ACCEPTED_RULES = [
-  // Lambda basic execution and the CDK-managed log retention roles.
+  // Lambda basic execution and the CDK-managed log retention roles. cdk-cross-account-route53's custom resource, which
+  // writes the API's alias record in the DNS account, trips no rule: CDK builds its provider from plain resources.
   'AwsSolutions-IAM4',
   // Wildcards scoped to one prefix (docs/*, records/*, feedback/*), the stage's API routes, and the models behind
   // the inference profiles in the profiles' regions.
@@ -128,11 +136,15 @@ describe('stateful stack', () => {
     });
   });
 
-  test("lets only the docs platform's publisher write docs/, matched by condition", () => {
-    const policy = JSON.stringify(template.findResources('AWS::S3::BucketPolicy'));
-    expect(policy).toContain(':role/docs/docs-publisher');
-    expect(policy).toContain('aws:PrincipalArn');
-    expect(policy).toContain('/docs/*');
+  // `make ingest-dev` uploads as an administrator of the account, through IAM and the key's default policy.
+  test('grants no one outside IAM the ingest bucket or the key', () => {
+    const policies = JSON.stringify({
+      ...template.findResources('AWS::S3::BucketPolicy'),
+      ...template.findResources('AWS::KMS::Key'),
+    });
+    expect(policies).not.toContain('docs-publisher');
+    expect(policies).not.toContain('aws:PrincipalArn');
+    expect(policies).not.toContain('/docs/*');
   });
 
   test('expires records and feedback after 30 days, and keeps eval-set/', () => {
@@ -147,11 +159,28 @@ describe('stateful stack', () => {
     expect(JSON.stringify(template.findResources('AWS::S3::Bucket'))).not.toContain('eval-set/');
   });
 
-  test('publishes the ingest bucket name for the docs platform', () => {
-    template.hasResourceProperties('AWS::SSM::Parameter', {
-      Name: SSM_PARAMETERS.ingestBucketName,
-    });
-  });
+  // Both stages share one account, so every name that must be unique there carries the stage.
+  test.each(STAGES)(
+    '%s publishes its parameters under its own prefix, and names its key, table and index for the stage',
+    (stage) => {
+      const slug = stage.toLowerCase();
+      const stageTemplate = Template.fromStack(statefulStack(stage).stack);
+      const names = Object.values(stageTemplate.findResources('AWS::SSM::Parameter')).map(
+        (parameter) => (parameter as { Properties: { Name: string } }).Properties.Name
+      );
+      // All but the API's URL, which the stateless stack writes.
+      const { apiUrl, ...own } = ssmParameters(slug);
+      expect(names.sort()).toEqual(Object.values(own).sort());
+      expect(apiUrl).toBe(`/orcasonar/${slug}/api-url`);
+      stageTemplate.hasResourceProperties('AWS::KMS::Alias', { AliasName: keyAlias(slug) });
+      stageTemplate.hasResourceProperties('AWS::DynamoDB::Table', {
+        TableName: `OrcaSonarTable-${slug}`,
+      });
+      stageTemplate.hasResourceProperties('AWS::Bedrock::KnowledgeBase', {
+        Name: `orcasonar-${slug}`,
+      });
+    }
+  );
 
   // A table update can create or delete one index at most, and a projection cannot change once the index exists, so
   // either change needs deploys of its own.
@@ -331,9 +360,9 @@ describe('stateless stack', () => {
     );
     expect(auditing).toHaveLength(1);
     const [auditId, audit] = auditing[0]!;
-    // Prod's audit log is for the portal's administrators; beta's is open to every reader for now.
+    // Prod's audit log is for the platform's administrators; dev's for its administrators and developers.
     expect(audit.Properties.Environment).toMatchObject({ Variables: { AUDIT_GROUP: 'admin' } });
-    expect(getOrcaSonarStatelessStackProps('BETA').auditGroup).toBe('*');
+    expect(getOrcaSonarStatelessStackProps('DEV').auditGroup).toBe('admin,devs');
 
     const routes = methods.filter((method) => method.route.startsWith('GET /api/v1/audit/'));
     expect(routes.map((method) => method.route).sort()).toEqual([
@@ -415,51 +444,82 @@ describe('stateless stack', () => {
     });
   });
 
-  test("allows CORS from prod's docs and OrcaUI hosts only", () => {
+  test("allows CORS from prod's docs and portal hosts only", () => {
     const cors = JSON.stringify(template.findResources('AWS::ApiGateway::Method'));
-    for (const origin of [
-      ...DOCS_ORIGINS.PROD,
-      'https://orcaui.umccr.org',
-      'https://portal.umccr.org',
-    ]) {
+    for (const origin of [...DOCS_ORIGINS.PROD, ...PORTAL_ORIGINS.PROD]) {
       expect(cors).toContain(origin);
     }
-    expect(cors).not.toContain('docs.dev.umccr.org');
-    expect(cors).not.toContain('portal.dev.umccr.org');
+    expect(DOCS_ORIGINS.PROD).toEqual(['https://docs.ccgcm.org']);
+    expect(PORTAL_ORIGINS.PROD).toEqual(['https://portal.ccgcm.org']);
+    expect(cors).not.toContain('ccgcm.dev');
+    expect(cors).not.toContain('umccr.org');
+  });
+
+  test('allows CORS from dev’s docs and portal hosts only, over HTTPS', () => {
+    expect(getOrcaSonarStatelessStackProps('DEV').corsAllowOrigins).toEqual([
+      'https://docs.ccgcm.dev',
+      'https://portal.ccgcm.dev',
+    ]);
   });
 
   test.each(STAGES)(
-    "%s accepts ID tokens from the docs panel's and OrcaUI's clients, and from no other host",
+    "%s accepts ID tokens from the stage's docs and portal clients, by their own parameters",
     (stage) => {
-      const props = getOrcaSonarStatelessStackProps(stage);
-      expect(props.allowedClientIdParameters.slice(0, 2)).toEqual([
-        '/cognito/docs-app/app-client-id',
-        '/orcaui/cog_app_client_id_stage',
+      const slug = stage.toLowerCase();
+      expect(getOrcaSonarStatelessStackProps(stage).allowedClientIdParameters).toEqual([
+        `/orcasonar/${slug}/cognito/client_ids/docs`,
+        `/orcasonar/${slug}/cognito/client_ids/portal`,
       ]);
-      expect(props.corsAllowOrigins.every((origin) => origin.startsWith('https://'))).toBe(true);
     }
   );
 
-  test('accepts the localhost client in beta only, for portal apps run locally against dev', () => {
-    expect(getOrcaSonarStatelessStackProps('BETA').allowedClientIdParameters).toEqual([
-      '/cognito/docs-app/app-client-id',
-      '/orcaui/cog_app_client_id_stage',
-      '/cognito/localhost-app/app-client-id',
-    ]);
-    expect(getOrcaSonarStatelessStackProps('PROD').allowedClientIdParameters).not.toContain(
-      '/cognito/localhost-app/app-client-id'
+  // infrastructure-unimelb's `umccr-intelligence/orcasonar-<stage>` unit writes them, copied from the DNS and auth
+  // accounts; CloudFormation reads them as it deploys.
+  test("reads the hostname, certificate, zone, delegation role, pool and clients from the stage's parameters", () => {
+    const parameters = Object.values(
+      template.toJSON().Parameters as Record<string, { Default?: string }>
+    )
+      .map((parameter) => parameter.Default)
+      .filter((name): name is string => name?.startsWith('/orcasonar/') ?? false);
+    const platform = platformParameters('prod');
+    expect(parameters).toEqual(
+      expect.arrayContaining([
+        platform.hostname,
+        platform.certificateArn,
+        platform.hostedZoneId,
+        platform.delegationRoleArn,
+        platform.userPoolId,
+        platform.clientId('docs'),
+        platform.clientId('portal'),
+      ])
     );
+    expect(parameters.every((name) => name.startsWith('/orcasonar/prod/'))).toBe(true);
   });
 
-  test("passes the clients' IDs to the authorizer, read from SSM at deploy", () => {
-    const parameters = JSON.stringify(template.toJSON().Parameters);
-    expect(parameters).toContain('/cognito/docs-app/app-client-id');
-    expect(parameters).toContain('/orcaui/cog_app_client_id_stage');
-    expect(parameters).not.toContain('/cognito/localhost-app/app-client-id');
-    expect(parameters).not.toContain('/data_portal/client/data2/cog_app_client_id_stage');
-    expect(
-      JSON.stringify(Template.fromStack(statelessStack('BETA').stack).toJSON().Parameters)
-    ).toContain('/cognito/localhost-app/app-client-id');
+  // The zone is in umccr-dns-prod; a stack can write there only through the zone's delegation role.
+  test("writes the API's alias record into the DNS account through the delegation role", () => {
+    const records = Object.values(
+      template.findResources('Custom::CrossAccountRoute53RecordSet')
+    ) as { Properties: Record<string, unknown> }[];
+    expect(records).toHaveLength(1);
+    const record = records[0]!.Properties;
+    const recordSets = JSON.stringify(record['ResourceRecordSets']);
+    expect(recordSets).toContain('\\"Type\\":\\"A\\"');
+    expect(recordSets).toContain('RegionalDomainName');
+    expect(JSON.stringify(record['HostedZoneId'])).toContain('orcasonarproddnshostedzoneid');
+    expect(JSON.stringify(record['AssumeRoleArn'])).toContain('orcasonarproddnsdelegationrolearn');
+    template.resourceCountIs('AWS::Route53::RecordSet', 0);
+    const assuming = Object.values(template.findResources('AWS::IAM::Policy')).filter((policy) =>
+      JSON.stringify(policy).includes('sts:AssumeRole')
+    );
+    expect(assuming).toHaveLength(1);
+  });
+
+  test('names the API and its WAF metric for the stage, which share an account', () => {
+    template.hasResourceProperties('AWS::ApiGateway::RestApi', { Name: 'OrcaSonarApi-prod' });
+    template.hasResourceProperties('AWS::WAFv2::WebACL', {
+      VisibilityConfig: Match.objectLike({ MetricName: 'OrcaSonarApi-prod' }),
+    });
   });
 
   test('puts WAF in front of the API', () => {
@@ -547,13 +607,13 @@ describe('stateless stack', () => {
     template.hasResourceProperties('AWS::Lambda::Function', {
       Environment: {
         Variables: Match.objectLike({
-          GUARDRAIL_VERSION_PARAMETER: SSM_PARAMETERS.guardrailVersion,
+          GUARDRAIL_VERSION_PARAMETER: PROD.guardrailVersion,
         }),
       },
     });
     const policies = JSON.stringify(template.findResources('AWS::IAM::Policy'));
     expect(policies).toContain('ssm:GetParameter');
-    expect(policies).toContain(`:parameter${SSM_PARAMETERS.guardrailVersion}`);
+    expect(policies).toContain(`:parameter${PROD.guardrailVersion}`);
   });
 
   test('follows each ingestion job, and raises an alarm when one fails', () => {
@@ -564,11 +624,11 @@ describe('stateless stack', () => {
       LogGroupName: { Ref: Match.stringLikeRegexp('^IngestRunFunctionLogGroup') },
       FilterPattern: '{ $.outcome = "job-failed" }',
       MetricTransformations: [
-        Match.objectLike({ MetricNamespace: 'OrcaSonar', MetricName: 'IngestionJobsFailed' }),
+        Match.objectLike({ MetricNamespace: NAMESPACE, MetricName: 'IngestionJobsFailed' }),
       ],
     });
     template.hasResourceProperties('AWS::CloudWatch::Alarm', {
-      Namespace: 'OrcaSonar',
+      Namespace: NAMESPACE,
       MetricName: 'IngestionJobsFailed',
       Threshold: 1,
     });
@@ -582,27 +642,43 @@ describe('stateless stack', () => {
     });
   });
 
-  // A cost leaving its bounds is the only alert; the other alarms are state to look at in CloudWatch.
-  test('tells the alerts channel only when spend goes over a limit, as it fires and not as it clears', () => {
-    const alarms = template.findResources('AWS::CloudWatch::Alarm') as Record<
-      string,
-      { Properties: { AlarmActions?: unknown[]; OKActions?: unknown[] } }
-    >;
-    expect(Object.keys(alarms).length).toBeGreaterThan(1);
-    const notifying = Object.entries(alarms).filter(
+  type Alarms = Record<string, { Properties: { AlarmActions?: unknown[]; OKActions?: unknown[] } }>;
+  const notifyingAlarms = (alarms: Alarms) =>
+    Object.entries(alarms).filter(
       ([, { Properties: alarm }]) => alarm.AlarmActions ?? alarm.OKActions
     );
+
+  // Until the stage's Slack channel exists (phase 2), the alarms change state in CloudWatch only.
+  test.each(STAGES)('%s tells no one while it names no alerts topic', (stage) => {
+    expect(getOrcaSonarStatelessStackProps(stage).alertsTopicName).toBeUndefined();
+    const alarms = template.findResources('AWS::CloudWatch::Alarm') as Alarms;
+    expect(Object.keys(alarms).length).toBeGreaterThan(1);
+    expect(notifyingAlarms(alarms)).toEqual([]);
+  });
+
+  // A cost leaving its bounds is the only alert; the other alarms are state to look at in CloudWatch.
+  test('tells the alerts topic only when spend goes over a limit, as it fires and not as it clears', () => {
+    const stack = new OrcaSonarStatelessStack(new App(), 'AlertingStateless', {
+      env: ENVIRONMENTS.PROD,
+      ...getOrcaSonarStatelessStackProps('PROD'),
+      alertsTopicName: 'AwsChatBotTopic-alert-prod',
+    });
+    const alarms = Template.fromStack(stack).findResources('AWS::CloudWatch::Alarm') as Alarms;
+    const notifying = notifyingAlarms(alarms);
     expect(notifying.map(([id]) => id)).toEqual([
       expect.stringMatching(/^MonthlyBudgetNearlySpentAlarm/),
       expect.stringMatching(/^CallerCapSpentAlarm/),
     ]);
     for (const [, { Properties: alarm }] of notifying) {
-      // The account's hand-made topic, which AWS Chatbot posts to Slack; the stack never sets its policy.
+      // The account's topic, which AWS Chatbot posts to Slack; the stack never sets its policy.
       expect(JSON.stringify(alarm.AlarmActions)).toMatch(
-        /:sns:ap-southeast-2:\d{12}:AwsChatBotTopic-alerts"/
+        /:sns:ap-southeast-2:\d{12}:AwsChatBotTopic-alert-prod"/
       );
       expect(alarm.OKActions).toBeUndefined();
     }
+    expect(
+      JSON.stringify(Template.fromStack(stack).findResources('AWS::SNS::TopicPolicy'))
+    ).not.toContain('AwsChatBotTopic');
   });
 
   test("keeps the budget's notices on their own topic, which only AWS Budgets may publish to", () => {
@@ -639,19 +715,19 @@ describe('stateless stack', () => {
         '{ ((($.outcome = "stream-error") || ($.outcome = "answer-error")) && ' +
         '($.code = "unavailable")) || ($.outcome = "error") }',
       MetricTransformations: [
-        Match.objectLike({ MetricNamespace: 'OrcaSonar', MetricName: 'AnswersFailed' }),
+        Match.objectLike({ MetricNamespace: NAMESPACE, MetricName: 'AnswersFailed' }),
       ],
     });
     template.hasResourceProperties('AWS::Logs::MetricFilter', {
       LogGroupName: { Ref: Match.stringLikeRegexp('^ChatFunctionLogGroup') },
       FilterPattern: '{ ($.outcome = "settle-error") || ($.outcome = "write-error") }',
       MetricTransformations: [
-        Match.objectLike({ MetricNamespace: 'OrcaSonar', MetricName: 'WritesFailed' }),
+        Match.objectLike({ MetricNamespace: NAMESPACE, MetricName: 'WritesFailed' }),
       ],
     });
     for (const metric of ['AnswersFailed', 'WritesFailed']) {
       template.hasResourceProperties('AWS::CloudWatch::Alarm', {
-        Namespace: 'OrcaSonar',
+        Namespace: NAMESPACE,
         MetricName: metric,
       });
     }
@@ -671,11 +747,11 @@ describe('stateless stack', () => {
         LogGroupName: { Ref: Match.stringLikeRegexp('^ChatFunctionLogGroup') },
         FilterPattern: `{ ($.outcome = "over-limit") && ($.limit = "${limit}") }`,
         MetricTransformations: [
-          Match.objectLike({ MetricNamespace: 'OrcaSonar', MetricName: metric, MetricValue: '1' }),
+          Match.objectLike({ MetricNamespace: NAMESPACE, MetricName: metric, MetricValue: '1' }),
         ],
       });
       template.hasResourceProperties('AWS::CloudWatch::Alarm', {
-        Namespace: 'OrcaSonar',
+        Namespace: NAMESPACE,
         MetricName: metric,
         Statistic: 'Sum',
         Threshold: 1,

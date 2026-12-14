@@ -110,8 +110,11 @@ export interface OrcaSonarStatelessStackProps extends StackProps {
    * publish to it; without one, no alarm notifies anyone.
    */
   readonly alertsTopicName?: string;
-  /** The Cognito groups whose members may read the audit log, or `['*']` for every caller the authorizer accepts. */
-  readonly auditGroups: string[];
+  /**
+   * The Cognito groups whose members may read the audit log, comma-separated, such as `admin,devs`, or `*` for every
+   * caller the authorizer accepts.
+   */
+  readonly auditGroup: string;
 }
 
 const NODE_RUNTIME = Runtime.NODEJS_24_X;
@@ -341,7 +344,7 @@ export class OrcaSonarStatelessStack extends Stack {
     const audit = this.function('AuditFunction', 'audit.ts', props, {
       timeout: Duration.seconds(29),
       memorySize: 512,
-      environment: { ...common, AUDIT_GROUPS: props.auditGroups.join(',') },
+      environment: { ...common, AUDIT_GROUP: props.auditGroup },
     });
     table.grantReadData(audit);
     audit.addToRolePolicy(

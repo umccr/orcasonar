@@ -43,6 +43,6 @@ export const addStageStacks = (app: App, stage: OrcaSonarStage) => {
     stackName: stageStackName(stage, STATELESS_STACK_ID),
     tags: stackTags(STATELESS_STACK_ID),
   });
-  stateless.addDependency(stateful);
+  stateless.addStackDependency(stateful);
   return { stage: scope, stateful, stateless };
 };

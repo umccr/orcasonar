@@ -25,4 +25,5 @@ fileMatchPattern: 'docs/**'
 
 - Use the vocabulary in `project.md` (reader, caller, exchange, conversation, hold, settle, cap).
 - Never paste account IDs, ARNs, bucket names, tokens or a person's email address into a page.
-- Changing only `docs/` or Markdown starts neither pipeline.
+- Changing only `docs/` or Markdown starts neither pipeline, once the pipelines are deployed. The pages reach the
+  knowledge base only through `make ingest-dev`.

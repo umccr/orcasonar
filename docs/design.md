@@ -1,8 +1,9 @@
 # OrcaSonar design
 
 The decisions behind OrcaSonar and the reasons for them, with its diagrams and costs. Designed on 2026-10-09, with
-prices and AWS details checked on 2026-10-08 and 2026-10-09. What is deployed is in [architecture.md](architecture.md)
-and the API in [api.md](api.md).
+prices and AWS details checked on 2026-10-08 and 2026-10-09, and revised on 2026-12-15 for the move to UniMelb's
+`umccr-intelligence-prod` account. What is deployed is in [architecture.md](architecture.md) and the API in
+[api.md](api.md).
 
 Related, in `umccr/docs-platform`: the
 [docs.umccr.org platform design](https://github.com/umccr/docs-platform/blob/main/docs/design/docs.umccr.org%20Platform%20Design.md)
@@ -12,10 +13,11 @@ and [ADR-0007, chat through OrcaSonar](https://github.com/umccr/docs-platform/bl
 
 | Topic          | Decision, and why                                                                                                                                                                                                                                          |
 | -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Repository     | `umccr/orcasonar`, with two pipelines, one per stack.                                                                                                                                                                                                      |
-| Address        | `sonar.<stage>.umccr.org`; `sonar.umccr.org` can follow if a page for people ever lives there.                                                                                                                                                             |
+| Repository     | `umccr/orcasonar`, with two pipelines, one per stack, once the account has its GitHub connection and Slack; until then the stage stacks are deployed by hand.                                                                                              |
+| Account        | UniMelb's `umccr-intelligence-prod`, for both stages, so every name that must be unique in an account carries the stage: the stacks, SSM parameters, the key alias, the API and the metric namespace. No VPC: nothing in the stacks needs one.             |
+| Address        | `orcasonar.ccgcm.dev` for dev and `orcasonar.ccgcm.org` for prod, beside the docs sites and the portal. It was `sonar.<stage>.umccr.org` in UMCCR's accounts.                                                                                              |
 | API            | A regional API Gateway REST API, because the HTTP APIs OrcaBus services use cannot stream and stop at 30 seconds. Versioned under `/api/v1`, so `/api/v2` can sit beside it, and every error has one shape, API Gateway's own included ([api.md](api.md)). |
-| Callers        | Cognito ID tokens, the way the portal calls OrcaBus, from named clients only: `docs-app`, OrcaUI's and, in beta, `localhost`. Not OrcaBus's whole list, which includes a client for machine tokens: machine callers wait for caps of their own.            |
+| Callers        | Cognito ID tokens from the stage's `ccgcm-auth-<stage>` pool, from named clients only: the docs site's `ccgcm-docs-<stage>` and the portal's `ccgcm-portal-<stage>`. The pool's other clients are refused, and machine callers wait for caps of their own. |
 | API docs       | Swagger UI and the contract served on each stage, as the OrcaBus services serve theirs.                                                                                                                                                                    |
 | Sources        | UMCCR documentation only. Databases and APIs for real data come later, each as its own data source with its own access rules.                                                                                                                              |
 | Knowledge base | A Bedrock managed knowledge base, serverless and pay per use, in its default configuration: managed embeddings, hybrid search and the managed reranker.                                                                                                    |
@@ -32,21 +34,21 @@ notetaker) and Orcasound, an existing orca hydrophone project.
 
 ## At a glance
 
-Callers reach OrcaSonar only through the API, and only the docs site pipeline writes into it.
+Callers reach OrcaSonar only through the API, and only `make ingest-dev` writes into it.
 [architecture.md](architecture.md#components) describes each part.
 
 ```mermaid
 flowchart TB
-    panel["Docs chat panel on docs.umccr.org,<br/>OrcaUI: the reader's ID token"]
-    later["Later: portal apps,<br/>AI agents, scripts"]
+    panel["Docs chat panel on docs.ccgcm.dev,<br/>portal apps: the reader's ID token"]
+    later["Later: machine clients,<br/>AI agents, scripts"]
 
     subgraph stateless["OrcaSonarStatelessStack"]
-        waf["AWS WAF<br/>managed rules, rate limit"] --> api["API Gateway REST API<br/>sonar.#lt;stage#gt;.umccr.org"]
+        waf["AWS WAF<br/>managed rules, rate limit"] --> api["API Gateway REST API<br/>orcasonar.ccgcm.dev"]
         api -- "no token needed" --> mock["Mock integrations<br/>/api/v1/health, /schema/*"]
         api -- "verify the token" --> authz["Lambda authorizer<br/>Cognito ID token"]
         api -- "token routes" --> chat["Chat Lambda<br/>POST /chat, streamed"]
         api -- "token routes" --> query["Query Lambda<br/>/search, /documents, /feedback,<br/>/chat/history"]
-        api -- "token routes,<br/>admin group only" --> audit["Audit Lambda<br/>/audit/*"]
+        api -- "token routes,<br/>audit groups only" --> audit["Audit Lambda<br/>/audit/*"]
     end
 
     subgraph stateful["OrcaSonarStatefulStack, under the Sonar KMS key"]
@@ -58,7 +60,7 @@ flowchart TB
     end
 
     claude["Claude Sonnet 5 on Bedrock<br/>au. profile: Sydney and Melbourne"]
-    publish["Docs site pipeline<br/>publish steps, as docs-publisher"]
+    publish["make ingest-dev<br/>export-kb, then aws s3 sync"]
 
     panel -- "HTTPS" --> waf
     later -.-> waf
@@ -81,7 +83,7 @@ everything else needs the authorizer's approval before a function runs.
 
 ```mermaid
 flowchart TD
-    request["A request to sonar.#lt;stage#gt;.umccr.org"] --> waf{"AWS WAF: bad reputation,<br/>bad input or over the rate limit?"}
+    request["A request to orcasonar.ccgcm.dev"] --> waf{"AWS WAF: bad reputation,<br/>bad input or over the rate limit?"}
     waf -- yes --> blocked["403, blocked"]
     waf -- no --> route{"Which route?"}
     route -- "OPTIONS, CORS preflight<br/>GET /api/v1/health<br/>GET /schema/swagger-ui/<br/>GET /schema/openapi.json" --> mock["API Gateway answers from a mock integration:<br/>a fixed body; no function runs"]
@@ -122,7 +124,7 @@ sequenceDiagram
     Gateway->>Chat: invoke, with response streaming
     Chat->>Table: hold the most an answer can cost against the caller's spend today and the month's
     opt the first answer over the caller's daily cap, or over 95% of the month's budget
-        Chat->>Chat: log over-limit, which an alarm posts to the alerts Slack channel
+        Chat->>Chat: log over-limit, which an alarm counts
     end
     Chat-->>Panel: event: meta {exchangeId, conversationId}
     Chat->>Table: the conversation's last 6 turns
@@ -144,14 +146,15 @@ sequenceDiagram
 
 ## Ingestion
 
-OrcaSonar reads neither GitHub nor docs.umccr.org: each site's publish uploads its pages to the ingest bucket, and
-OrcaSonar indexes whatever is there. Ingestion jobs on one data source cannot overlap, and many sites can publish at
-once, so a scheduled check starts one job at a time rather than one per publish. A push is usually searchable within
-about 20 minutes. [architecture.md](architecture.md#ingestion) has the mechanism and the metadata format.
+OrcaSonar reads neither GitHub nor the docs sites: `make ingest-dev` exports each site's pages from its checkout and
+uploads them to the ingest bucket, and OrcaSonar indexes whatever is there. Ingestion jobs on one data source cannot
+overlap, and an upload changes many objects, so a scheduled check starts one job at a time rather than one per change.
+An upload is usually searchable within about 20 minutes. Later, a pipeline that each docs repository starts will
+upload instead. [architecture.md](architecture.md#ingestion) has the mechanism and the metadata format.
 
 ```mermaid
 flowchart TB
-    build["Docs site build<br/>export-kb, after the strict build"] --> publish["Publish step<br/>as docs-publisher, one site"]
+    build["make ingest-dev<br/>export-kb from each checkout's HEAD"] --> publish["aws s3 sync, one site<br/>links pointed at docs.ccgcm.dev"]
     publish -- "put and delete<br/>docs/#lt;slug#gt;/…md and .metadata.json" --> bucket[("Ingest bucket<br/>versioned, Sonar key")]
     bucket -. "EventBridge: object created<br/>or deleted under docs/" .-> mark["Ingest mark Lambda"]
     mark -- "mark stale, with the change's event ID" --> flag[("Sonar table<br/>stale mark, started job")]
@@ -174,8 +177,8 @@ AWS-managed storage, encrypted with our key, rather than in a resource in our ac
 Making it enforceable rather than a default:
 
 1. **No data kept by Bedrock.** Set the account's Bedrock data-retention mode to `none` in ap-southeast-2, with an SCP
-   that stops anyone changing it, so models that require retention refuse to run. It is `inherit` in dev: an
-   organisation administrator's decision.
+   that stops anyone changing it, so models that require retention refuse to run. It is `inherit` in
+   `umccr-intelligence-prod`: an organisation administrator's decision.
 2. **Only the models we chose.** The chat role may stream only from the `au.` profiles for Sonnet 5 and Haiku 4.5, and
    the models behind them in Sydney and Melbourne.
 3. **No outside sources.** Only the ingest bucket feeds the knowledge base, and nothing outside AWS is called.
@@ -213,7 +216,7 @@ a day.
 ```mermaid
 flowchart TD
     question["A question reaches the chat Lambda"] --> limits{"This caller's spend today under $1,<br/>and the month's under 95% of the budget?"}
-    limits -- "no, for the first answer over each:<br/>once a day for a caller, once a month" --> warn["Log over-limit; an alarm posts it<br/>to the alerts Slack channel"]
+    limits -- "no, for the first answer over each:<br/>once a day for a caller, once a month" --> warn["Log over-limit; an alarm posts it to the<br/>alerts Slack channel, once the stage has one"]
     limits -- yes --> hold["Hold $0.10, the most an answer can cost,<br/>against the caller's and the month's spend"]
     warn --> hold
     hold --> answer["Answer, within the per-request limits"]
@@ -249,9 +252,9 @@ Only the platform team should read the records; today that rests on who has acce
 policy.
 
 The audit log keeps the same exchanges, failed ones too, with the reader's email, so portal administrators can review
-them through the API without account access. Who may is one setting, `AUDIT_GROUP`, so a group of OrcaSonar's own can
-replace `admin`. The email stays out of the logs and the records, and readers must be told about it before prod
-([open items](project.md#open-items)).
+them through the API without account access. Who may is one setting, `AUDIT_GROUP`, a list of Cognito groups: `admin`
+and `devs` in dev, `admin` in prod. The email stays out of the logs and the records, and readers must be told about it
+before prod ([open items](project.md#open-items)).
 
 Bedrock's model invocation logging is a setting for the whole account and Region, and would capture every Bedrock
 call with full prompts. OrcaSonar writes its own records instead: leave invocation logging off unless OrcaSonar is the
@@ -259,16 +262,18 @@ account's only Bedrock user.
 
 ## Deploying
 
-Each stack has its own pipeline, so the data and the API deploy apart.
+Each stack deploys on its own, so the data and the API deploy apart. Until the account has its GitHub connection and
+Slack, both are deployed by hand with `pnpm cdk-stage`. Then a pipeline per stack, in the same account, takes over the
+same stacks:
 
 ```mermaid
 flowchart LR
     push["Push to main"] --> test["Tests: infrastructure,<br/>app and cdk-nag"]
     test --> synth["Synth"]
-    synth --> beta["Beta<br/>dev account"]
-    beta --> approve{"PromoteToProd<br/>approval"}
-    approve --> prod["Prod<br/>prod account"]
-    test & synth & beta & prod -. "failures" .-> slack["Slack alerts"]
+    synth --> dev["Dev<br/>umccr-intelligence-prod"]
+    dev --> approve{"PromoteToProd<br/>approval"}
+    approve --> prod["Prod<br/>umccr-intelligence-prod"]
+    test & synth & dev & prod -. "failures" .-> slack["Slack alerts"]
 ```
 
 | Stack                     | Holds                                                                                                       | Why it is separate                                   |
@@ -276,6 +281,7 @@ flowchart LR
 | `OrcaSonarStatefulStack`  | the Sonar KMS key, ingest and records buckets, Sonar table, knowledge base and its data source, guardrail   | data and the index survive API changes; kept in prod |
 | `OrcaSonarStatelessStack` | the API and its domain, WAF, the functions, the API docs, ingestion scheduling, alarms, the budget backstop | changes often and is safe to replace                 |
 
+Each stage's stacks carry its name, such as `Dev-OrcaSonarStatefulStack`, since both stages share the account.
 [deploy.md](deploy.md) has the steps.
 
 ## Sources

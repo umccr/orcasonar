@@ -1,7 +1,7 @@
 import { RemovalPolicy } from 'aws-cdk-lib';
 import { RetentionDays } from 'aws-cdk-lib/aws-logs';
 import { platformParameters } from '../shared/platform';
-import type { DeploymentStage } from '../toolchain/deployment-pipeline';
+import { DEPLOYMENT_STAGE_IDS, type DeploymentStage } from '../toolchain/deployment-pipeline';
 import { OrcaSonarStatefulStackProps } from './stateful-stack';
 import { OrcaSonarStatelessStackProps } from './stateless-stack';
 
@@ -11,7 +11,7 @@ import { OrcaSonarStatelessStackProps } from './stateless-stack';
  */
 export type OrcaSonarStage = 'DEV' | 'PROD';
 
-/** Each stage's slug, in its stack names, SSM parameters, key alias, metric namespace and `/health`. */
+/** Each stage's slug, in its SSM parameters, key alias, metric namespace, other resource names and `/health`. */
 export const STAGE_SLUG: Record<OrcaSonarStage, DeploymentStage> = { DEV: 'dev', PROD: 'prod' };
 
 /**
@@ -25,12 +25,12 @@ export const STATEFUL_STACK_ID = 'OrcaSonarStatefulStack';
 export const STATELESS_STACK_ID = 'OrcaSonarStatelessStack';
 
 /**
- * A stage stack's CloudFormation name, such as `dev-OrcaSonarStatefulStack`: both stages share one account, so the
- * names carry the stage. Fixed once deployed: renaming the stateful stack creates a new, empty knowledge base and new
- * buckets.
+ * A stage stack's CloudFormation name, such as `Dev-OrcaSonarStatefulStack`: both stages share one account, so the
+ * names carry the stage, as its pipeline stage ID (`Dev`, `Prod`), like umccr/frontend-unimelb's `Dev-DocsHosting`.
+ * Fixed once deployed: renaming the stateful stack creates a new, empty knowledge base and new buckets.
  */
 export const stageStackName = (stage: OrcaSonarStage, stackId: string): string =>
-  `${STAGE_SLUG[stage]}-${stackId}`;
+  `${DEPLOYMENT_STAGE_IDS[STAGE_SLUG[stage]]}-${stackId}`;
 
 /**
  * The docs hosts whose chat panel calls the API. Keep in step with `SONAR_API_URLS` in umccr/frontend-unimelb's
@@ -42,8 +42,8 @@ export const DOCS_ORIGINS: Record<OrcaSonarStage, string[]> = {
 };
 
 /**
- * The portal's hosts, where the OrcaSonar Console runs. A portal app run on a developer's machine calls the API
- * through its dev server's proxy, so it needs no origin here.
+ * The portal's hosts, whose apps call the API, as the OrcaSonar Console will once it moves there. A portal app run on a
+ * developer's machine calls the API through its dev server's proxy, so it needs no origin here.
  */
 export const PORTAL_ORIGINS: Record<OrcaSonarStage, string[]> = {
   DEV: ['https://portal.ccgcm.dev'],
@@ -108,12 +108,12 @@ const ALERTS_TOPIC_NAMES: Record<OrcaSonarStage, string | undefined> = {
 };
 
 /**
- * Who may read the audit log, everyone's questions with their emails: the Cognito groups whose members may, which the
- * pool's pre-token Lambda sets from umccr/infrastructure-unimelb's `auth-master-users-and-groups.hcl`, or `*` for
- * every reader with a token the authorizer accepts. Dev is for the platform's administrators and developers for now;
- * prod for its administrators.
+ * Who may read the audit log, everyone's questions with their emails: the Cognito groups whose members may, comma-
+ * separated, or `*` for every reader with a token the authorizer accepts. The pool's pre-token Lambda sets the groups
+ * from umccr/infrastructure-unimelb's `auth-master-users-and-groups.hcl`. Dev is for the platform's administrators and
+ * developers for now; prod for its administrators.
  */
-const AUDIT_GROUPS: Record<OrcaSonarStage, string[]> = { DEV: ['admin', 'devs'], PROD: ['admin'] };
+const AUDIT_GROUP: Record<OrcaSonarStage, string> = { DEV: 'admin,devs', PROD: 'admin' };
 
 export const getOrcaSonarStatefulStackProps = (
   stage: OrcaSonarStage
@@ -148,5 +148,5 @@ export const getOrcaSonarStatelessStackProps = (
   logRetention: stage === 'PROD' ? RetentionDays.THREE_MONTHS : RetentionDays.ONE_MONTH,
   alertEmails: ALERT_EMAILS[stage],
   alertsTopicName: ALERTS_TOPIC_NAMES[stage],
-  auditGroups: AUDIT_GROUPS[stage],
+  auditGroup: AUDIT_GROUP[stage],
 });

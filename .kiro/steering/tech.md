@@ -20,23 +20,25 @@ the AWS SDK they run is the one the tests ran. Dependency build scripts are off 
 
 ## Commands
 
-| Command          | What it does                                                                 |
-| ---------------- | ---------------------------------------------------------------------------- |
-| `make install`   | install the workspace from the lockfile, and the pre-commit git hook         |
-| `make check`     | `pnpm audit`, Prettier and ESLint outside `app/`, then every pre-commit hook |
-| `make check-all` | `make check`, plus the app's type check, lint and format check               |
-| `make test`      | infrastructure tests: `tsc --noEmit`, then Jest with cdk-nag                 |
-| `make test-all`  | `make test`, plus the app's Vitest tests                                     |
-| `make cdk-synth` | synthesize both toolchain stacks and every stage stack                       |
-| `make fix`       | Prettier and ESLint fixes in both packages                                   |
-| `make dev`       | the API on `http://127.0.0.1:8787/api/v1`, in memory, no AWS (long-running)  |
+| Command           | What it does                                                                   |
+| ----------------- | ------------------------------------------------------------------------------ |
+| `make install`    | install the workspace from the lockfile, and the pre-commit git hook           |
+| `make check`      | `pnpm audit`, Prettier and ESLint outside `app/`, then every pre-commit hook   |
+| `make check-all`  | `make check`, plus the app's type check, lint and format check                 |
+| `make test`       | infrastructure tests: `tsc --noEmit`, then Jest with cdk-nag                   |
+| `make test-all`   | `make test`, plus the app's Vitest tests                                       |
+| `make cdk-list`   | list the stage stacks `pnpm cdk-stage` deploys, then both toolchain stacks     |
+| `make cdk-synth`  | synthesize those stage stacks, both toolchain stacks and their stage stacks    |
+| `make fix`        | Prettier and ESLint fixes in both packages                                     |
+| `make dev`        | the API on `http://127.0.0.1:8787/api/v1`, in memory, no AWS (long-running)    |
+| `make ingest-dev` | export the docs sites with docs-toolkit and upload them to dev's ingest bucket |
 
 - Run `make check-all && make test-all` before declaring work done.
 - One test file: `pnpm exec jest test/stage.test.ts` at the root, or `pnpm exec vitest run src/services/budget.test.ts`
   in `app/`. Never run Vitest in watch mode.
 - `make dev` is a long-running server: ask the user to run it rather than running it yourself.
-- No test calls AWS or needs credentials. Do not run `cdk deploy`, `cdk destroy` or any AWS command that changes an
-  account unless the user explicitly asks.
+- No test calls AWS or needs credentials. Do not run `cdk deploy`, `cdk destroy`, `make ingest-dev` (without
+  `DRY_RUN=1` or `BUILD_ONLY=1`) or any AWS command that changes an account unless the user explicitly asks.
 
 ## Style
 
@@ -66,6 +68,8 @@ the AWS SDK they run is the one the tests ran. Dependency build scripts are off 
 - GitHub Actions (`.github/workflows/pr-tests.yml`) on pull requests and pushes to `main`: `make check` (without
   `no-commit-to-branch`), `make test`, `make cdk-synth`; `cd app && pnpm check && pnpm test`; a detect-secrets scan.
   Actions are pinned by commit SHA.
-- The CodePipelines deploy `main`. Push filters choose the pipeline: `app/` starts only the stateless one; one stack's
-  file starts only that stack's pipeline; `docs/` or Markdown starts neither; anything else (such as `config.ts` or the
-  lockfile) starts both. In every account the stateful stack deploys first.
+- The CodePipelines are not deployed yet: until they are, the stage stacks are deployed by hand with
+  `pnpm cdk-stage deploy`, the stateful stack first. Once deployed, they deploy `main`. Push filters choose the
+  pipeline: `app/` starts only the stateless one; one stack's file starts only that stack's pipeline; `docs/` or
+  Markdown starts neither; anything else (such as `config.ts` or the lockfile) starts both. In each stage the stateful
+  stack deploys first.
