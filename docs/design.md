@@ -13,7 +13,7 @@ and [ADR-0007, chat through OrcaSonar](https://github.com/umccr/docs-platform/bl
 
 | Topic          | Decision, and why                                                                                                                                                                                                                                          |
 | -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Repository     | `umccr/orcasonar`, with two pipelines, one per stack, once the account has its GitHub connection and Slack; until then the stage stacks are deployed by hand.                                                                                              |
+| Repository     | `umccr/orcasonar`, with two pipelines in the same account, one per stack.                                                                                                                                                                                  |
 | Account        | UniMelb's `umccr-intelligence-prod`, for both stages, so every name that must be unique in an account carries the stage: the stacks, SSM parameters, the key alias, the API and the metric namespace. No VPC: nothing in the stacks needs one.             |
 | Address        | `orcasonar.ccgcm.dev` for dev and `orcasonar.ccgcm.org` for prod, beside the docs sites and the portal. It was `sonar.<stage>.umccr.org` in UMCCR's accounts.                                                                                              |
 | API            | A regional API Gateway REST API, because the HTTP APIs OrcaBus services use cannot stream and stop at 30 seconds. Versioned under `/api/v1`, so `/api/v2` can sit beside it, and every error has one shape, API Gateway's own included ([api.md](api.md)). |
@@ -262,9 +262,8 @@ account's only Bedrock user.
 
 ## Deploying
 
-Each stack deploys on its own, so the data and the API deploy apart. Until the account has its GitHub connection and
-Slack, both are deployed by hand with `pnpm cdk-stage`. Then a pipeline per stack, in the same account, takes over the
-same stacks:
+Each stack deploys on its own, so the data and the API deploy apart: a pipeline per stack, in the same account. Prod's
+stage comes with prod, and Slack alerts once the account has its channel:
 
 ```mermaid
 flowchart LR

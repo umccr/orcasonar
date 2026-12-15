@@ -42,7 +42,7 @@ test-all: test
 dev:
 	@(cd app && $(PNPM) dev)
 
-# The stage stacks deployed by hand (`pnpm cdk-stage`), then the two pipelines (`pnpm cdk-stateful`, `cdk-stateless`).
+# The stage stacks without a pipeline (`pnpm cdk-stage`), then the two pipelines (`pnpm cdk-stateful`, `cdk-stateless`).
 cdk-list:
 	@$(PNPM) cdk-stage list
 	@$(PNPM) cdk-stateful list

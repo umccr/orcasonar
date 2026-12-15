@@ -68,8 +68,8 @@ the AWS SDK they run is the one the tests ran. Dependency build scripts are off 
 - GitHub Actions (`.github/workflows/pr-tests.yml`) on pull requests and pushes to `main`: `make check` (without
   `no-commit-to-branch`), `make test`, `make cdk-synth`; `cd app && pnpm check && pnpm test`; a detect-secrets scan.
   Actions are pinned by commit SHA.
-- The CodePipelines are not deployed yet: until they are, the stage stacks are deployed by hand with
-  `pnpm cdk-stage deploy`, the stateful stack first. Once deployed, they deploy `main`. Push filters choose the
-  pipeline: `app/` starts only the stateless one; one stack's file starts only that stack's pipeline; `docs/` or
-  Markdown starts neither; anything else (such as `config.ts` or the lockfile) starts both. In each stage the stateful
-  stack deploys first.
+- The CodePipelines, `OrcaSonarStateful` and `OrcaSonarStateless`, run in `umccr-intelligence-prod` and deploy
+  `PIPELINE_BRANCH`: the migration branch until it merges, then `main`. Push filters choose the pipeline: `app/`
+  starts only the stateless one; one stack's file starts only that stack's pipeline; `docs/` or Markdown starts
+  neither; anything else (such as `config.ts` or the lockfile) starts both, at once, so the stateless one can deploy
+  first. Failed runs post nothing until `PIPELINE_NOTIFICATIONS` is on. `pnpm cdk-stage deploy` is for emergencies.

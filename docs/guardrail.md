@@ -43,8 +43,8 @@ A policy change publishes a new version and writes it to `/orcasonar/<stage>/gua
 read every five minutes. The old version stays as their fallback until the next stateless deploy.
 
 1. Change the policies in `stateful-stack.ts`, and the table above.
-2. Deploy the stateful stack, then the stateless one: `pnpm cdk-stage deploy Dev/OrcaSonarStatefulStack`, then
-   `Dev/OrcaSonarStatelessStack` ([deploy.md](deploy.md)), until the pipelines deploy them, stateful first.
+2. Merge: the stateful pipeline deploys the new version to dev ([later deploys](deploy.md#later-deploys)), and chat
+   functions pick it up within five minutes.
 3. Run the tests below in dev, and compare answers on `eval-set/` ([runbook](runbook.md#read-the-records)).
 4. Delete old versions, which count towards a quota:
 

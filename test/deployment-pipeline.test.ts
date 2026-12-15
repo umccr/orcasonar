@@ -1,11 +1,12 @@
 // umccr/docs-platform holds an earlier copy of these tests and the construct, from before dev and per-stage stack names.
 import { App, CfnOutput, CfnWaitConditionHandle, Stack, StackProps } from 'aws-cdk-lib';
-import { Template } from 'aws-cdk-lib/assertions';
+import { Match, Template } from 'aws-cdk-lib/assertions';
 import type { Construct } from 'constructs';
 import {
   DEPLOYMENT_STAGES,
   DeploymentPipeline,
   DeploymentPipelineProps,
+  githubConnectionParameter,
   PROMOTE_TO_PROD,
 } from '../infrastructure/toolchain/deployment-pipeline';
 import { STAGE_ENVIRONMENTS, TOOLCHAIN_ENVIRONMENT } from '../infrastructure/environments';
@@ -22,12 +23,18 @@ class SampleStack extends Stack {
   }
 }
 
-type Action = { Name: string; RunOrder?: number; TimeoutInMinutes?: number };
+type Action = {
+  Name: string;
+  RunOrder?: number;
+  TimeoutInMinutes?: number;
+  Configuration?: Record<string, unknown>;
+};
 type PipelineProperties = {
   Name: string;
   Stages: Array<{ Name: string; Actions: Action[] }>;
   Triggers?: unknown[];
 };
+type Statement = { Action: string | string[]; Resource: unknown };
 
 const ENVIRONMENTS = STAGE_ENVIRONMENTS;
 
@@ -35,7 +42,7 @@ const build = (overrides: Partial<DeploymentPipelineProps<SampleStackProps>> = {
   const app = new App();
   const toolchain = new Stack(app, 'Toolchain', { env: TOOLCHAIN_ENVIRONMENT });
   const deployment = new DeploymentPipeline<SampleStackProps>(toolchain, 'DeploymentPipeline', {
-    pipelineName: 'UMCCR-Sample',
+    pipelineName: 'Sample',
     repository: 'umccr/sample',
     includedFilePaths: ['infrastructure/**'],
     excludedFilePaths: ['**/*.md'],
@@ -70,7 +77,7 @@ describe('DeploymentPipeline', () => {
   test.each(DEPLOYMENT_STAGES)(
     "deploys the stack to %s under that stage's name, with its props and tags",
     (stage) => {
-      const stack = deployment.stacks[stage];
+      const stack = deployment.stacks[stage]!;
       expect(stack.stackName).toBe(`${stage}-SampleStack`);
       expect(stack.account).toBe(ENVIRONMENTS[stage].account);
       Template.fromStack(stack).hasOutput('Greeting', { Value: stage });
@@ -84,7 +91,7 @@ describe('DeploymentPipeline', () => {
   );
 
   test('deploys dev, then prod, which starts with PromoteToProd', () => {
-    expect(pipeline.Name).toBe('UMCCR-Sample');
+    expect(pipeline.Name).toBe('Sample');
     expect(pipeline.Stages.map((stage) => stage.Name)).toEqual([
       'Source',
       'Build',
@@ -127,12 +134,45 @@ describe('DeploymentPipeline', () => {
 
   test('names its Slack notification rule after the pipeline', () => {
     template.hasResourceProperties('AWS::CodeStarNotifications::NotificationRule', {
-      Name: 'UMCCR-Sample',
+      Name: 'Sample',
     });
   });
 
-  test('encrypts artifacts with its own rotated key, and keeps nothing after a failed first create', () => {
-    template.hasResourceProperties('AWS::KMS::Key', { EnableKeyRotation: true });
+  test("reads the source through its organisation's connection, and may use it under either prefix", () => {
+    const parameter = Object.entries(
+      template.toJSON().Parameters as Record<string, { Default?: string }>
+    ).find(([, candidate]) => candidate.Default === '/github-connections/umccr/arn');
+    expect(parameter).toBeDefined();
+    const connection = { Ref: parameter![0] };
+    expect(pipeline.Stages[0]!.Actions[0]!.Configuration).toMatchObject({
+      ConnectionArn: connection,
+    });
+    const statements = Object.values(template.findResources('AWS::IAM::Policy')).flatMap(
+      (policy) =>
+        (policy as { Properties: { PolicyDocument: { Statement: Statement[] } } }).Properties
+          .PolicyDocument.Statement
+    );
+    for (const action of ['codestar-connections:UseConnection', 'codeconnections:UseConnection']) {
+      expect(
+        statements.some(
+          (statement) =>
+            [statement.Action].flat().includes(action) &&
+            JSON.stringify(statement.Resource) === JSON.stringify(connection)
+        )
+      ).toBe(true);
+    }
+  });
+
+  // The stages deploy in the pipeline's own account, so its deploy role reads the artifacts without a key of its own.
+  test("encrypts artifacts with the account's AWS-managed S3 key, and keeps nothing after a failed first create", () => {
+    template.resourceCountIs('AWS::KMS::Key', 0);
+    template.hasResourceProperties('AWS::S3::Bucket', {
+      BucketEncryption: {
+        ServerSideEncryptionConfiguration: [
+          { ServerSideEncryptionByDefault: Match.objectEquals({ SSEAlgorithm: 'aws:kms' }) },
+        ],
+      },
+    });
     const policies = Object.values(template.toJSON().Resources as Record<string, object>).map(
       (resource) => (resource as { DeletionPolicy?: string }).DeletionPolicy
     );
@@ -168,8 +208,45 @@ describe('DeploymentPipeline options', () => {
 
   test('builds another branch, and links the source tag to it', () => {
     const { deployment } = build({ branch: 'release' });
-    expect(deployment.stacks.dev.tags.tagValues()['umccr-org:Source']).toBe(
+    expect(deployment.stacks.dev!.tags.tagValues()['umccr-org:Source']).toBe(
       'https://github.com/umccr/sample/tree/release'
     );
+  });
+
+  test('deploys dev alone, with no approval and no prod stack', () => {
+    const { app, toolchain, deployment } = build({ stages: ['dev'] });
+    const stages = pipelineOf(Template.fromStack(toolchain)).Stages;
+    expect(stages.map((stage) => stage.Name)).toEqual(['Source', 'Build', 'UpdatePipeline', 'Dev']);
+    expect(stages.flatMap((stage) => stage.Actions.map((action) => action.Name))).not.toContain(
+      PROMOTE_TO_PROD
+    );
+    expect(Object.keys(deployment.stacks)).toEqual(['dev']);
+    expect(app.synth().stacksRecursively.map((stack) => stack.stackName)).not.toContain(
+      'prod-SampleStack'
+    );
+  });
+
+  test('deploys the stages in order, whatever order they are given in', () => {
+    const { toolchain } = build({ stages: ['prod', 'dev'] });
+    const stages = pipelineOf(Template.fromStack(toolchain)).Stages.map((stage) => stage.Name);
+    expect(stages.slice(-2)).toEqual(['Dev', 'Prod']);
+  });
+
+  test('refuses a pipeline with no stage', () => {
+    expect(() => build({ stages: [] })).toThrow(/deploys no stage/);
+  });
+
+  test('without Slack notifications, has no rule and reads no Slack parameter', () => {
+    const { toolchain } = build({ slackNotification: false });
+    const template = Template.fromStack(toolchain);
+    template.resourceCountIs('AWS::CodeStarNotifications::NotificationRule', 0);
+    expect(JSON.stringify(template.toJSON().Parameters)).not.toContain('chatbot_arn');
+  });
+
+  test.each([
+    ['umccr/orcasonar', '/github-connections/umccr/arn'],
+    ['OrcaBus/service-sample', '/github-connections/orcabus/arn'],
+  ])("reads %s's connection from %s", (repository, parameter) => {
+    expect(githubConnectionParameter(repository)).toBe(parameter);
   });
 });

@@ -1,15 +1,15 @@
 # Runbook
 
 Operating OrcaSonar, in UniMelb's `umccr-intelligence-prod` account. Deploying it is in [deploy.md](deploy.md):
-changes are pull requests, deployed to dev by hand once merged, until the pipelines exist. The examples are dev's: its
+changes are pull requests, which the pipelines deploy to dev once merged. The examples are dev's: its
 parameters are under `/orcasonar/dev/` and its API is at `https://orcasonar.ccgcm.dev/api/v1`.
 
 ## An alarm fired
 
 Only `MonthlyBudgetNearlySpentAlarm` and `CallerCapSpentAlarm` can tell anyone: they publish to the stage's alerts
 topic, which AWS Chatbot posts to the stage's Slack channel (`alert-dev` or `alert-prod`), as they fire, and say
-nothing as they clear. **No stage has that topic yet** ([alerts](deploy.md#alerts)), so until the pipelines and their
-Slack channels exist, every alarm only changes state in CloudWatch: look there. The others never notify anyone: the
+nothing as they clear. **No stage has that topic yet** ([alerts](deploy.md#alerts)), so until the account has its
+Slack channels, every alarm only changes state in CloudWatch: look there. The others never notify anyone: the
 logs below, and the audit log for answers, say what failed. An alarm's name starts with the stack's,
 `Dev-OrcaSonarStatelessStack-`, then the alarm's name below. Those in `ALARM` now:
 
@@ -123,8 +123,7 @@ stages share `umccr-intelligence-prod`, so one agreement serves both.
 4. Add its rates to `app/src/services/pricing.ts`, in US dollars per million tokens at the Australian profile's
    prices, so that the budget counts it.
 5. Before it answers readers, compare it with the current model on the evaluation set in `eval-set/`.
-6. Merge, then deploy the stateless stack to dev by hand ([later deploys](deploy.md#later-deploys)). Once the
-   pipelines exist, the stateless pipeline deploys it.
+6. Merge: the stateless pipeline deploys it to dev ([later deploys](deploy.md#later-deploys)).
 
 ## The index is stale
 
@@ -165,6 +164,43 @@ question gets "I couldn't find this in UMCCR's documentation".
 ## Change the guardrail
 
 Follow [guardrail.md](guardrail.md#change-the-guardrail).
+
+## A pipeline run failed
+
+The pipelines, `OrcaSonarStateful` and `OrcaSonarStateless`, post nothing yet ([the pipelines](deploy.md#the-pipelines)),
+so a failed run shows only in CodePipeline. The stage that failed, and the run's ID:
+
+```sh
+P=OrcaSonarStateless   # or OrcaSonarStateful
+aws codepipeline get-pipeline-state --name "$P" --output table \
+  --query 'stageStates[].[stageName, latestExecution.status, latestExecution.pipelineExecutionId]'
+aws codepipeline list-action-executions --pipeline-name "$P" --max-items 5 --output table \
+  --query 'actionExecutionDetails[].[stageName, actionName, status, output.executionResult.externalExecutionSummary]'
+```
+
+| Stage            | What failed                                                       | Where to look                                                                                                                                    |
+| ---------------- | ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `Source`         | fetching the branch through the shared GitHub connection          | the action's message; [the GitHub connection](deploy.md#the-github-connection): its status, and the AWS Connector app's access to the repository |
+| `Build`          | a test, or `cdk synth`                                            | the CodeBuild log, linked from the failed action in the console; fix it and push                                                                 |
+| `UpdatePipeline` | the pipeline updating itself: `cdk deploy` of its toolchain stack | its CodeBuild log; usually the CDK bootstrap, or an IAM change to the pipeline                                                                   |
+| `Assets`         | uploading the functions' code                                     | its CodeBuild log                                                                                                                                |
+| `Dev`, `Prod`    | the stage stack's deploy, in CloudFormation                       | the stack's failed events, below. After a failed first create, the stack is in `ROLLBACK_COMPLETE`: delete it before the next run                |
+
+```sh
+aws cloudformation describe-stack-events --stack-name Dev-OrcaSonarStatelessStack --output table \
+  --query "StackEvents[?ends_with(ResourceStatus, 'FAILED')].[Timestamp, LogicalResourceId, ResourceStatusReason]"
+```
+
+Then push a fix, which starts a new run, or run the failed actions again, for a cause outside the code:
+
+```sh
+aws codepipeline retry-stage-execution --pipeline-name "$P" --stage-name <the stage> \
+  --pipeline-execution-id <the run's ID> --retry-mode FAILED_ACTIONS
+aws codepipeline start-pipeline-execution --name "$P"   # the branch's latest commit, from the start
+```
+
+If a pipeline cannot deploy at all, deploy by hand ([in an emergency](deploy.md#by-hand-in-an-emergency)), and push the
+same change.
 
 ## Remove a site's documents
 

@@ -20,7 +20,24 @@ export const STAGE_SLUG: Record<OrcaSonarStage, DeploymentStage> = { DEV: 'dev',
  */
 export const DEPLOYED_STAGES: readonly OrcaSonarStage[] = ['DEV'];
 
-/** The stage stacks' construct IDs, the same deployed by hand (`Dev/<ID>`) and by the pipelines. */
+/**
+ * The branch the pipelines build. The feature branch until it merges: the merging commit sets `main`, so each pipeline
+ * moves itself to `main` as it deploys that commit (docs/deploy.md, "Merging the migration").
+ */
+export const PIPELINE_BRANCH: string = 'feat/migrate-umccr-intelligence';
+
+/**
+ * Whether a failed pipeline run posts to Slack. Off until the account has an AWS Chatbot channel for build alerts, named
+ * by `/chatbot_arn/slack/alerts-build`; until then, check the pipelines after each push.
+ */
+export const PIPELINE_NOTIFICATIONS = false;
+
+/** The stages the pipelines deploy: the deployed stages, so prod's stage and its approval come with prod. */
+export const PIPELINE_STAGES: readonly DeploymentStage[] = DEPLOYED_STAGES.map(
+  (stage) => STAGE_SLUG[stage]
+);
+
+/** The stage stacks' construct IDs, the same deployed by the pipelines and by hand (`Dev/<ID>`). */
 export const STATEFUL_STACK_ID = 'OrcaSonarStatefulStack';
 export const STATELESS_STACK_ID = 'OrcaSonarStatelessStack';
 
@@ -85,7 +102,7 @@ const CALLER_DAILY_USD = 1;
 
 /**
  * API Gateway access logs need the account's API Gateway CloudWatch role, which umccr/infrastructure-unimelb's
- * `umccr-intelligence/apigateway-account` unit sets. Without the role, the deploy fails, so check with
+ * `umccr-intelligence/orcasonar-dev` unit sets for the whole account, prod included. Without the role, the deploy fails, so check with
  * `aws apigateway get-account --query cloudwatchRoleArn` before the first deploy.
  */
 const ACCESS_LOGS: Record<OrcaSonarStage, boolean> = { DEV: true, PROD: true };

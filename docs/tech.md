@@ -43,8 +43,8 @@ orcasonar/
 │   ├── shared/                   # platform.ts (the account, the platform's SSM names) and git-commit.ts
 │   ├── stage/                    # config.ts (settings per stage), constants.ts (names both stacks share),
 │   │                             # stateful-stack.ts, stateless-stack.ts, api-docs.ts (OpenAPI JSON, Swagger UI),
-│   │                             # stage-stacks.ts (a stage's two stacks, deployed by hand with pnpm cdk-stage)
-│   └── toolchain/                # the pipelines, not deployed yet: deployment-pipeline.ts and a stack each
+│   │                             # stage-stacks.ts (a stage's two stacks without a pipeline: pnpm cdk-stage)
+│   └── toolchain/                # the pipelines: deployment-pipeline.ts and a stack each
 ├── scripts/ingest-docs.sh        # make ingest-dev: export the docs sites and upload them to the ingest bucket
 ├── test/                         # Jest: the stage stacks with cdk-nag, cdk-stage's names, the pipelines
 ├── docs/                         # these pages, published at docs.ccgcm.dev/orcasonar/ (and docs.umccr.org)
@@ -166,13 +166,13 @@ after 30 days, and `eval-set/`, which is kept.
 
 ## The infrastructure
 
-`bin/deploy.ts` synthesizes what `-c deployMode` names, and throws without it. `pnpm cdk-stage …` builds the two
-stacks of each stage in `DEPLOYED_STAGES`, dev only for now, at `Dev/OrcaSonarStatefulStack` and
-`Dev/OrcaSonarStatelessStack`, to deploy by hand. `pnpm cdk-stateful …` and `pnpm cdk-stateless …` build one toolchain
-stack each, a pipeline that builds its stage stack per stage at
-`<toolchain stack>/DeploymentPipeline/<Dev|Prod>/<stack>`. Both give a stage's stacks the same names,
-`Dev-OrcaSonarStatefulStack` and `Dev-OrcaSonarStatelessStack` (`stageStackName`), so the pipelines take over the
-stacks deployed by hand ([deploy.md](deploy.md)).
+`bin/deploy.ts` synthesizes what `-c deployMode` names, and throws without it. `pnpm cdk-stateful …` and
+`pnpm cdk-stateless …` build one toolchain stack each, `OrcaSonarStatefulStack` and `OrcaSonarStatelessStack`, holding
+the pipelines `OrcaSonarStateful` and `OrcaSonarStateless`, which build their stage stack for each stage in
+`DEPLOYED_STAGES`, dev only for now, at `<toolchain stack>/DeploymentPipeline/<Dev|Prod>/<stack>`. `pnpm cdk-stage …`
+builds the same stage stacks without a pipeline, at `Dev/OrcaSonarStatefulStack` and `Dev/OrcaSonarStatelessStack`, to
+deploy by hand in an emergency. Both give a stage's stacks the same names, `Dev-OrcaSonarStatefulStack` and
+`Dev-OrcaSonarStatelessStack` (`stageStackName`), so each updates what the other deployed ([deploy.md](deploy.md)).
 
 SSM is the interface between the stacks: the stateful stack writes `/orcasonar/<stage>/…` (`ssmParameters` in
 `constants.ts`), and the stateless stack reads them when it deploys, with the platform's parameters under the same
@@ -224,11 +224,15 @@ actions pinned by commit SHA, read-only permissions and no persisted credentials
 
 **The pipelines** are self-mutating CDK pipelines (CodePipeline V2), one per stack, built by
 `infrastructure/toolchain/deployment-pipeline.ts`, adapted from OrcaBus's `DeploymentStackPipeline` so that nothing is
-named for OrcaBus ([diagram](design.md#deploying)). They are not deployed yet: they wait for the account's GitHub
-connection and Slack, and until then the stage stacks are deployed by hand. Steps run on CodeBuild's ARM Amazon
-Linux 2023 image with Node.js 24 and install with `pnpm install --frozen-lockfile --ignore-scripts`. The stateful
-pipeline tests with `pnpm test`; the stateless one adds `cd app && pnpm check && pnpm test`. A failed run posts to the
-alerts Slack channel.
+named for OrcaBus ([diagram](design.md#deploying)). They run in `umccr-intelligence-prod`, beside the stages, and
+build `umccr/orcasonar` at `PIPELINE_BRANCH` (`infrastructure/stage/config.ts`) through the `umccr` organisation's
+GitHub connection, shared from UniMelb's toolchain account and named by `/github-connections/umccr/arn`. Since they
+deploy in their own account, their artifacts need no KMS key of their own: the bucket uses the account's AWS-managed
+S3 key. Each deploys the stages in `DEPLOYED_STAGES`, dev only for now; prod adds its stage, after the
+`PromoteToProd` approval. Steps run on CodeBuild's ARM Amazon Linux 2023 image with Node.js 24 and install with
+`pnpm install --frozen-lockfile --ignore-scripts`. The stateful pipeline tests with `pnpm test`; the stateless one adds
+`cd app && pnpm check && pnpm test`. A failed run posts to the alerts Slack channel once `PIPELINE_NOTIFICATIONS` is
+on; it is off until the account has the channel.
 
 ## Commands
 
@@ -259,7 +263,9 @@ or `pnpm exec vitest run src/services/budget.test.ts` in `app/`. `make dev` allo
   can call only the Australian profiles, the WAF body rules only count, every name carries the stage, the alias record
   goes through the DNS account's delegation role, and only spend over a limit tells the alerts topic, as it fires, once
   the stage names one. `test/stage-stacks.test.ts` checks the names, account and order `pnpm cdk-stage` deploys with.
-  `test/deployment-pipeline.test.ts` checks that nothing in the pipeline construct is named for OrcaBus.
+  `test/deployment-pipeline.test.ts` checks the pipeline construct: its stages and approval, its trigger, the shared
+  connection and the source's permissions on it, the artifacts' encryption, and that nothing is named for OrcaBus.
+  `test/toolchain.test.ts` checks the two pipelines: their names, branch and connection, dev only, and no Slack.
 - **cdk-nag** v3 runs as a validation plugin, so an unacknowledged finding fails synth. The accepted AwsSolutions
   rules are in `ACCEPTED_RULES` in `test/stage.test.ts`, each with its reason; `test/cdk-nag-helpers.ts` explains v3's
   acknowledgements.

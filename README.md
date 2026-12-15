@@ -23,19 +23,19 @@ docs chat panel, the portal's apps ──HTTPS──▶ AWS WAF ─▶ API Gatew
 make ingest-dev ─▶ ingest bucket docs/<slug>/ ─▶ (every 15 minutes, if changed) ingestion job ─▶ knowledge base
 ```
 
-| Piece                                                                         | Where                                                                 |
-| ----------------------------------------------------------------------------- | --------------------------------------------------------------------- |
-| API, WAF, authorizer, functions, ingestion schedule, alarms, budget           | `OrcaSonarStatelessStack` (`infrastructure/stage/stateless-stack.ts`) |
-| Sonar KMS key, ingest and records buckets, table, knowledge base, guardrail   | `OrcaSonarStatefulStack` (`infrastructure/stage/stateful-stack.ts`)   |
-| The API and functions: Hono on Node.js 24                                     | `app/`                                                                |
-| Two pipelines, one per stack, not deployed yet: dev, then prod after approval | `infrastructure/toolchain/`                                           |
+| Piece                                                                                                  | Where                                                                 |
+| ------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------- |
+| API, WAF, authorizer, functions, ingestion schedule, alarms, budget                                    | `OrcaSonarStatelessStack` (`infrastructure/stage/stateless-stack.ts`) |
+| Sonar KMS key, ingest and records buckets, table, knowledge base, guardrail                            | `OrcaSonarStatefulStack` (`infrastructure/stage/stateful-stack.ts`)   |
+| The API and functions: Hono on Node.js 24                                                              | `app/`                                                                |
+| Two pipelines, one per stack, in the same account: dev, then prod after approval once prod is deployed | `infrastructure/toolchain/`                                           |
 
 Every route but `/health` and the API docs needs a Cognito ID token from an allowed app client. The contract is
 [app/schema/openapi.yaml](app/schema/openapi.yaml), browsable on each stage at `/schema/swagger-ui/`, as on
 [orcasonar.ccgcm.dev](https://orcasonar.ccgcm.dev/schema/swagger-ui/).
 
 Both stages run in UniMelb's `umccr-intelligence-prod` account: dev now, and prod at `orcasonar.ccgcm.org` once its
-sign-in and DNS exist. Until the pipelines are deployed, the stage stacks are deployed by hand with `pnpm cdk-stage`
+sign-in and DNS exist. The pipelines `OrcaSonarStateful` and `OrcaSonarStateless` deploy the stage stacks
 ([deploy.md](docs/deploy.md)). The earlier deployment in UMCCR's accounts, at `sonar.prod.umccr.org`, keeps serving
 docs.umccr.org until prod is live here, and is then retired.
 

@@ -53,8 +53,8 @@ The full picture is in `docs/`. Read the page that covers the area before changi
 | prod  | `https://orcasonar.ccgcm.org/api/v1`, not deployed yet | `docs.ccgcm.org`, `portal.ccgcm.org` | $50    |
 
 Both stages run in UniMelb's `umccr-intelligence-prod` account, as `Dev-OrcaSonarStatefulStack`,
-`Dev-OrcaSonarStatelessStack` and later `Prod-…`. Until the pipelines are deployed, the stage stacks are deployed by
-hand with `pnpm cdk-stage`; the pipelines then deploy to dev, then to prod after approval. Prod waits for the
+`Dev-OrcaSonarStatelessStack` and later `Prod-…`. The pipelines `OrcaSonarStateful` and `OrcaSonarStateless`, in the
+same account, deploy them: to dev, and, once prod is deployed, to prod after approval. Prod waits for the
 `ccgcm-auth-prod` pool and a DNS zone for `orcasonar.ccgcm.org`. The earlier deployment in UMCCR's accounts, at
 `sonar.prod.umccr.org`, stays until the new prod is live, then is retired. `docs/project.md` lists the open items.
 

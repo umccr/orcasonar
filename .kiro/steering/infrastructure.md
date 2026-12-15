@@ -12,11 +12,13 @@ The CDK app is CommonJS, run by ts-node, and tested with Jest and cdk-nag. Run `
 
 - `bin/deploy.ts` synthesizes one mode per run, chosen by `-c deployMode=stage|stateful|stateless`. Without it the
   app throws.
-- `stage` (`pnpm cdk-stage …`) builds the stage stacks of each stage in `DEPLOYED_STAGES`, as `Dev/<stack>`, to deploy
-  by hand. Only dev is deployed today; this is how it is deployed until the pipelines exist.
-- `stateful` and `stateless` (`pnpm cdk-stateful …`, `pnpm cdk-stateless …`) each build a toolchain stack: a
-  self-mutating CDK pipeline that builds its stage stack per stage at
-  `<toolchain stack>/DeploymentPipeline/<Dev|Prod>/<stack>`. Neither pipeline is deployed yet.
+- `stateful` and `stateless` (`pnpm cdk-stateful …`, `pnpm cdk-stateless …`) each build a toolchain stack,
+  `OrcaSonarStatefulStack` or `OrcaSonarStatelessStack`: a self-mutating CDK pipeline, `OrcaSonarStateful` or
+  `OrcaSonarStateless`, in the same account, that builds its stage stack for each stage in `DEPLOYED_STAGES` at
+  `<toolchain stack>/DeploymentPipeline/<Dev|Prod>/<stack>`. It builds `PIPELINE_BRANCH` through the shared GitHub
+  connection that `/github-connections/umccr/arn` names. Only dev is deployed today.
+- `stage` (`pnpm cdk-stage …`) builds the same stage stacks without a pipeline, as `Dev/<stack>`, to deploy by hand in
+  an emergency.
 - Both stages run in one account, `umccr-intelligence-prod`, so each stage stack's name carries its stage
   (`stageStackName`): `Dev-OrcaSonarStatefulStack`, `Dev-OrcaSonarStatelessStack`, and `Prod-…` later. They are
   tagged `umccr-org:Product: OrcaSonar`.

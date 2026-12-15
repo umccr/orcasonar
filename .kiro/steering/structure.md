@@ -38,7 +38,7 @@ orcasonar/
 │   │   ├── stateful-stack.ts     # KMS key, buckets, table, knowledge base, guardrail
 │   │   ├── stateless-stack.ts    # API, WAF, authorizer, functions, ingestion schedule, alarms, budget
 │   │   └── api-docs.ts           # OpenAPI JSON and Swagger UI served by API Gateway
-│   └── toolchain/                # the two CodePipelines, not deployed yet
+│   └── toolchain/                # the two CodePipelines, OrcaSonarStateful and OrcaSonarStateless
 ├── scripts/ingest-docs.sh        # make ingest-dev: export the docs with docs-toolkit and upload them
 ├── test/                         # Jest: stage stacks with cdk-nag, cdk-stage, toolchain, pipeline construct
 ├── docs/                         # project, tech, design, architecture, api, deploy, runbook

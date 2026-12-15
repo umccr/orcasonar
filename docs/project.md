@@ -79,9 +79,8 @@ Every change keeps to these; [design.md](design.md) has the reasons.
 | prod  | `https://orcasonar.ccgcm.org/api/v1`, not deployed yet | `docs.ccgcm.org`, `portal.ccgcm.org` | $50            |
 
 Both stages run in UniMelb's `umccr-intelligence-prod` account, so every name there that must be unique carries the
-stage. Until the pipelines are deployed, which waits for the account's GitHub connection and Slack channels, the stage
-stacks are deployed by hand with `pnpm cdk-stage` ([deploy.md](deploy.md)); the pipelines then take over the same
-stacks, deploying to dev, then to prod after approval. Prod waits for the `ccgcm-auth-prod` pool and a DNS zone for
+stage. Two pipelines in the same account, one per stack, deploy them ([deploy.md](deploy.md)): to dev, and, once
+prod is deployed, to prod after approval. Prod waits for the `ccgcm-auth-prod` pool and a DNS zone for
 `orcasonar.ccgcm.org`.
 
 ## Where it stands
@@ -98,9 +97,9 @@ stacks, deploying to dev, then to prod after approval. Prod waits for the `ccgcm
 | 2026-11-12 | Readers' chat history, audit conversations, and the `localhost` client in beta (#6).                                                                                   |
 | 2026-11-19 | Prod deployed in UMCCR's prod account, at `sonar.prod.umccr.org`, for pilot users on docs.umccr.org.                                                                   |
 
-In `umccr-intelligence-prod`, checked read-only on 2026-12-14, nothing was deployed yet, not even the CDK bootstrap,
-and the Claude agreements were not accepted. Next is dev, deployed by hand ([deploy.md](deploy.md)), then the
-pipelines, then prod. The earlier deployment in UMCCR's accounts keeps serving docs.umccr.org from
+In `umccr-intelligence-prod`, checked read-only on 2026-12-16, nothing was deployed yet but the shared GitHub
+connections' parameters, not even the CDK bootstrap, and the Claude agreements were not accepted (2026-12-14). Next is
+dev, through the pipelines ([deploy.md](deploy.md)), then prod. The earlier deployment in UMCCR's accounts keeps serving docs.umccr.org from
 `sonar.prod.umccr.org` until prod is live here, and is then retired; its beta and its pipelines go once the move
 merges.
 
@@ -118,7 +117,7 @@ merges.
 | Whether the guardrail keeps masking email addresses and phone numbers in answers, the contacts the docs publish included.                                          | [guardrail.md](guardrail.md#open-items)                        |
 | The grounding check is confirmed to stop an answer the passages do not support.                                                                                    | [guardrail.md](guardrail.md#open-items)                        |
 | The chat panel's notice says administrators can review questions with the reader's email, before the audit log reaches prod readers.                               | `umccr/docs-toolkit`                                           |
-| The pipelines are deployed, once the account has its GitHub connection and its `alert-dev` and `alert-prod` Slack channels.                                        | `infrastructure-unimelb`, then `infrastructure/toolchain/`     |
+| Failed pipeline runs post to Slack, once the account has an AWS Chatbot channel for build alerts; until then, someone checks each run.                             | `infrastructure-unimelb`, then `PIPELINE_NOTIFICATIONS`        |
 | Each stage gets a budget of its own before prod: both stages' AWS Budgets backstops count the whole account's Bedrock spend.                                       | the `Budget` in `stateless-stack.ts`                           |
 | Caps and history follow the Cognito `sub`, which differs per identity provider: revisit when the clients offer Google as well as AAF.                              | the `ccgcm-auth-<stage>` pools in `infrastructure-unimelb`     |
 | AWS says where the managed knowledge base's embedding and reranking models run, before anything sensitive is indexed.                                              | [design.md](design.md#keeping-the-data-on-our-side)            |

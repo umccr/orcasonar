@@ -1,7 +1,7 @@
 # Deploying OrcaSonar
 
-Every step to deploy OrcaSonar in UniMelb's `umccr-intelligence-prod` account: the prerequisites, dev's two stage
-stacks deployed by hand, the documents, and connecting docs.ccgcm.dev. Operating it afterwards is in the
+Every step to deploy OrcaSonar in UniMelb's `umccr-intelligence-prod` account: the prerequisites, the two pipelines
+that deploy dev's stage stacks, the documents, and connecting docs.ccgcm.dev. Operating it afterwards is in the
 [runbook](runbook.md). docs.ccgcm.dev is deployed from `umccr/frontend-unimelb`, whose guide is its
 `docs/docs-deploy.md`.
 
@@ -11,16 +11,18 @@ stacks deployed by hand, the documents, and connecting docs.ccgcm.dev. Operating
 ## What gets deployed
 
 Both stages run in `umccr-intelligence-prod`: dev at `https://orcasonar.ccgcm.dev/api/v1` now, and prod at
-`orcasonar.ccgcm.org` later ([step 7](#step-7-prod)). Until the pipelines exist, the stage stacks are deployed by hand
-with `pnpm cdk-stage`.
+`orcasonar.ccgcm.org` later ([step 7](#step-7-prod)). Two pipelines in the same account deploy the stage stacks, one
+pipeline for each stack.
 
-| Piece                                                                                                                                                                                                        | Deployed by                                                              |
-| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------ |
-| The stateful stack: the Sonar KMS key (`alias/orcasonar-<stage>`), both buckets, table `OrcaSonarTable-<stage>`, knowledge base and guardrail `orcasonar-<stage>`, its `/orcasonar/<stage>/` parameters      | `pnpm cdk-stage deploy`, by hand                                         |
-| The stateless stack: the API `OrcaSonarApi-<stage>` at the stage's hostname with WAF, its DNS record, the six functions, budget `orcasonar-bedrock-<stage>` with its action, the alarms and the budget topic | `pnpm cdk-stage deploy`, by hand                                         |
-| The certificate, and the parameters that come from other accounts: the hostname, the DNS zone and its delegation role, the Cognito pool and clients                                                          | `umccr/infrastructure-unimelb`'s `umccr-intelligence/orcasonar-<stage>`  |
-| API Gateway's CloudWatch role, which the access logs need                                                                                                                                                    | `umccr/infrastructure-unimelb`'s `umccr-intelligence/apigateway-account` |
-| The documents in the ingest bucket                                                                                                                                                                           | `make ingest-dev`, by hand                                               |
+| Piece                                                                                                                                                                                                        | Deployed by                                                                                    |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------- |
+| The stateful stack: the Sonar KMS key (`alias/orcasonar-<stage>`), both buckets, table `OrcaSonarTable-<stage>`, knowledge base and guardrail `orcasonar-<stage>`, its `/orcasonar/<stage>/` parameters      | the `OrcaSonarStateful` pipeline                                                               |
+| The stateless stack: the API `OrcaSonarApi-<stage>` at the stage's hostname with WAF, its DNS record, the six functions, budget `orcasonar-bedrock-<stage>` with its action, the alarms and the budget topic | the `OrcaSonarStateless` pipeline                                                              |
+| The pipelines, in the toolchain stacks `OrcaSonarStatefulStack` and `OrcaSonarStatelessStack`; each pipeline then updates itself from the code it builds                                                     | `pnpm cdk-stateful deploy` and `pnpm cdk-stateless deploy`, by hand, once                      |
+| The certificate, and the parameters that come from other accounts: the hostname, the DNS zone and its delegation role, the Cognito pool and clients                                                          | `umccr/infrastructure-unimelb`'s `umccr-intelligence/orcasonar-<stage>`                        |
+| API Gateway's CloudWatch role, which the access logs need: one for the whole account                                                                                                                         | `umccr/infrastructure-unimelb`'s `umccr-intelligence/orcasonar-dev`                            |
+| The GitHub connection the pipelines read the repository through, shared with the account, and `/github-connections/umccr/arn`, which names it                                                                | `umccr/infrastructure-unimelb`'s toolchain account and `umccr-intelligence/github-connections` |
+| The documents in the ingest bucket                                                                                                                                                                           | `make ingest-dev`, by hand                                                                     |
 
 The stage stacks' CloudFormation names start with the stage's ID, `Dev-OrcaSonarStatefulStack` and
 `Dev-OrcaSonarStatelessStack`, and `cdk deploy` selects them by construct path, `Dev/OrcaSonarStatefulStack` and
@@ -28,17 +30,34 @@ The stage stacks' CloudFormation names start with the stage's ID, `Dev-OrcaSonar
 create a new, empty knowledge base and new buckets. Every other name that must be unique in the account carries the
 stage's slug: the parameters under `/orcasonar/dev/`, the key alias `alias/orcasonar-dev`, the API `OrcaSonarApi-dev`
 and the metric namespace `OrcaSonar/dev`. The stateless stack reads the parameters the stateful stack writes, so **the
-stateful stack deploys first**; `pnpm cdk-stage deploy 'Dev/*'` keeps that order.
+stateful stack deploys first**: the stateful pipeline's first run deploys dev before the stateless pipeline exists.
 
-The two pipelines (`infrastructure/toolchain/`, `pnpm cdk-stateful` and `pnpm cdk-stateless`) are not deployed yet:
-they wait for a GitHub connection and Slack channels in this account. Don't run those commands until then. Once
-deployed, the pipelines take over the same stage stacks, under the same names, and this guide changes with them.
+### The pipelines
+
+`OrcaSonarStateful` and `OrcaSonarStateless`, built by `infrastructure/toolchain/`, in toolchain stacks named
+`OrcaSonarStatefulStack` and `OrcaSonarStatelessStack`: the stage stacks' names without the stage's prefix, so always
+name a stack in full.
+
+- **Source**: `umccr/orcasonar` at `PIPELINE_BRANCH` in `infrastructure/stage/config.ts`, read through the connection
+  that `/github-connections/umccr/arn` names. Until the migration merges, that is `feat/migrate-umccr-intelligence`,
+  and every push to it deploys to dev; the commit that merges sets `main`
+  ([merging the migration](#merging-the-migration)).
+- **Stages**: `Source`; `Build`, the tests then `cdk synth`; `UpdatePipeline`, where the pipeline updates itself to
+  the pushed code, and restarts if that changed it; `Assets`, the stateless pipeline's function code; then `Dev`.
+  `Prod` comes once `DEPLOYED_STAGES` names `PROD`, opened by the `PromoteToProd` approval, which waits 60 minutes.
+- **What starts them**: a push to the branch, unless it changes only files the pipeline ignores. Both ignore `docs/`,
+  Markdown, `docs-site.yml`, `scripts/` and the other pipeline's stacks; the stateful pipeline also ignores `app/`.
+- **Notifications**: none yet (`PIPELINE_NOTIFICATIONS`), so check each run yourself
+  ([later deploys](#later-deploys)). They post to Slack once the account has an AWS Chatbot channel for build alerts.
+
+`pnpm cdk-stage` builds the same stage stacks without a pipeline, under the same names, for an emergency
+([by hand](#by-hand-in-an-emergency)).
 
 ## Before you start
 
 | For                                                                       | You need                                                                                                                              |
 | ------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
-| Checks, the Terraform units and by-hand deploys                           | admin on `umccr-intelligence-prod` through AWS SSO                                                                                    |
+| Checks, the Terraform unit, and the pipelines' toolchain stacks           | admin on `umccr-intelligence-prod` through AWS SSO                                                                                    |
 | Accepting the Claude model agreements and Anthropic's use-case form, once | an admin of the account who may subscribe in AWS Marketplace, with the go-ahead of whoever may accept licence terms for UniMelb on it |
 | The data-retention setting and its SCP                                    | an AWS organisation administrator, in UniMelb's cloud team                                                                            |
 
@@ -59,20 +78,21 @@ Docker is not needed. `make ingest-dev` also needs `perl`, and checkouts of `doc
 The account needs no VPC: the functions run outside one, and call only AWS APIs and the Cognito pool's public signing
 keys.
 
-A read-only check of the account on 2026-12-14 found nothing but its Control Tower stacks: no CDK bootstrap, no
-parameters, no certificate and no API Gateway CloudWatch role. Both Australian Claude profiles were `ACTIVE`, but
+A read-only check of the account on 2026-12-16 found its Control Tower stacks and the GitHub connections' parameters,
+and nothing else: no CDK bootstrap, no `/orcasonar/` parameters, no certificate, no API Gateway CloudWatch role and no
+pipelines. Both connections were `AVAILABLE`. On 2026-12-14, both Australian Claude profiles were `ACTIVE`, but
 neither model's agreement was accepted, nor Anthropic's use-case form submitted. Data retention was `inherit`.
 
 ## Order
 
 ```text
-1. Prerequisites: the Terraform units (the certificate and parameters, API Gateway's CloudWatch role), the CDK
-   bootstrap, the Claude model agreements (manual), data retention
+1. Prerequisites: the Terraform unit (the certificate, the parameters, API Gateway's CloudWatch role), the CDK
+   bootstrap, the GitHub connection, the Claude model agreements (manual), data retention
 2. Pre-flight checks, read-only
-3. Deploy dev's stateful stack
-4. Deploy dev's stateless stack
+3. The stateful pipeline: deploy it; its first run deploys dev's stateful stack
+4. The stateless pipeline: deploy it once step 3's run has deployed dev; its first run deploys dev's stateless stack
 5. Upload the documents: make ingest-dev
-6. Connect docs.ccgcm.dev: try the API with a token, then point the chat panel at it
+6. Connect docs.ccgcm.dev: try the API with a token; once dev runs from main, point the chat panel at it
 7. prod: later
 ```
 
@@ -80,28 +100,39 @@ neither model's agreement was accepted, nor Anthropic's use-case form submitted.
 
 ## Step 1: Prerequisites
 
-### The Terraform units
+### The Terraform unit
 
-Two units in `umccr/infrastructure-unimelb`, under `terraform/stacks/accounts/umccr-intelligence/`, each applied with
-`../../tg apply` from its folder:
+One unit in `umccr/infrastructure-unimelb`, `terraform/stacks/accounts/umccr-intelligence/orcasonar-dev`, applied with
+`../../tg apply` from its folder. Its account's README lists what it creates and how to check it.
 
-- **`orcasonar-dev`** issues the certificate for `orcasonar.ccgcm.dev` in ap-southeast-2, since a regional API Gateway
-  domain takes its certificate from its own Region, and validates it through `ApexCcgcmDevRoute53Role` in
-  `umccr-dns-prod`. It also writes the [parameters](#parameters) that come from other accounts, with the values copied
-  into its `terragrunt.hcl`, as `umccr-frontend/docs-dev` does.
-- **`apigateway-account`** sets API Gateway's account-wide CloudWatch role ([logging](#api-gateway-logging)). It is the
-  account's, not OrcaSonar's, so it stays out of OrcaSonar's stacks.
+- It issues the certificate for `orcasonar.ccgcm.dev` in ap-southeast-2, since a regional API Gateway domain takes its
+  certificate from its own Region, and validates it through `ApexCcgcmDevRoute53Role` in `umccr-dns-prod`.
+- It writes the [parameters](#parameters) that come from other accounts, with the values copied into its
+  `terragrunt.hcl`, as `umccr-frontend/docs-dev` does.
+- It sets API Gateway's CloudWatch role ([logging](#api-gateway-logging)). That is one setting for the whole account,
+  so it stays out of OrcaSonar's stacks, and prod's API will log through it too.
 
-The stateful stack needs neither; the stateless stack needs both.
+The stateful stack does not need the unit; the stateless stack does.
 
 ### The CDK bootstrap
 
-Once for the account, with the default execution policy and no `--trust`, as in the frontend account. The pipelines,
-when they come, run in this account and use the same bootstrap.
+Once for the account, with the default execution policy and no `--trust`, as in the frontend account. The pipelines
+run in this account, so they deploy with its own bootstrap roles.
 
 ```sh
 pnpm cdk-stage bootstrap "aws://$(aws sts get-caller-identity --query Account --output text)/ap-southeast-2"
 ```
+
+### The GitHub connection
+
+The pipelines read the repository through the connection to the `umccr` GitHub organisation that UniMelb's toolchain
+account owns and shares with this account through AWS RAM. `umccr/infrastructure-unimelb`'s
+`umccr-intelligence/github-connections` unit writes its ARN to `/github-connections/umccr/arn`, where the pipelines
+read it. Both are in place. The connection must be `AVAILABLE`, and the AWS Connector for GitHub app, installed in the
+`umccr` organisation, must be allowed to read `umccr/orcasonar`; the first run's `Source` action shows whether it is.
+
+CDK grants a pipeline's source only `codestar-connections:UseConnection`, so the pipeline construct adds
+`codeconnections:UseConnection`, for connections whose ARNs have the newer prefix, as the shared ones do.
 
 ### Model access
 
@@ -273,7 +304,7 @@ Their names are in `infrastructure/shared/platform.ts` (`platformParameters`) an
 
 ### API Gateway logging
 
-Access logs need API Gateway's account-level CloudWatch role, which the `apigateway-account` unit sets. Without it, a
+Access logs need API Gateway's account-level CloudWatch role, which the `orcasonar-dev` unit sets. Without it, a
 stage's deploy fails with access logs on (`ACCESS_LOGS` in `infrastructure/stage/config.ts`). Both stages have their
 access logs on, and execution logs stay off. Check before the first deploy:
 
@@ -287,7 +318,7 @@ Only `MonthlyBudgetNearlySpentAlarm` and `CallerCapSpentAlarm`, spend over a lim
 not as they clear: the limits warn, and answers go on. They publish to the stage's alerts topic, named in
 `ALERTS_TOPIC_NAMES` in `infrastructure/stage/config.ts`, which AWS Chatbot posts to the stage's Slack channel
 (`alert-dev`, `alert-prod`). The stack names the topic but never sets its policy, whose default statement lets the
-account's alarms publish. **No stage names one yet**: the topics and channels come with the pipelines, from
+account's alarms publish. **No stage names one yet**: the topics and channels come later, from
 `umccr/infrastructure-unimelb`'s `umccr-intelligence/alerts` unit, as `AwsChatBotTopic-alert-<stage>`. Until then no
 alarm notifies anyone; their state is in CloudWatch, and the logs and the audit log say what failed
 ([runbook](runbook.md#an-alarm-fired)).
@@ -336,35 +367,56 @@ aws apigateway get-domain-names --query "items[?domainName=='$HOST'].domainName"
 aws kms list-aliases --query "Aliases[?AliasName=='alias/orcasonar-dev'].AliasName"        # []
 aws bedrock list-guardrails --query "guardrails[?name=='orcasonar-dev'].name"              # []
 aws bedrock-agent list-knowledge-bases --query "knowledgeBaseSummaries[?name=='orcasonar-dev'].name"   # []
+aws codepipeline list-pipelines --query "pipelines[?starts_with(name, 'OrcaSonar')].name"            # [] before step 3
+
+# g) The GitHub connection: AVAILABLE
+aws codeconnections get-connection --query Connection.ConnectionStatus --output text --connection-arn \
+  "$(aws ssm get-parameter --name /github-connections/umccr/arn --query Parameter.Value --output text)"
 ```
 
-| If                                                                            | Then                                                                                                   |
-| ----------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
-| a parameter is missing                                                        | apply the `orcasonar-dev` unit ([step 1](#the-terraform-units)), or check you are in the right account |
-| the certificate is not `ISSUED`, does not cover the hostname, or is elsewhere | stop: the custom domain needs all three; check the unit's validation record                            |
-| `cloudwatchRoleArn` is `None`                                                 | apply the `apigateway-account` unit                                                                    |
-| there is no `CDKToolkit` stack                                                | [bootstrap](#the-cdk-bootstrap) the account                                                            |
-| the signing keys do not answer 200                                            | check the pool ID; every token would be refused                                                        |
-| a name is taken                                                               | stop, and find out what owns it                                                                        |
+| If                                                                            | Then                                                                                                  |
+| ----------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| the connection's parameter is missing, or the connection is not `AVAILABLE`   | [the GitHub connection](#the-github-connection): infrastructure-unimelb's toolchain account owns it   |
+| a parameter is missing                                                        | apply the `orcasonar-dev` unit ([step 1](#the-terraform-unit)), or check you are in the right account |
+| the certificate is not `ISSUED`, does not cover the hostname, or is elsewhere | stop: the custom domain needs all three; check the unit's validation record                           |
+| `cloudwatchRoleArn` is `None`                                                 | apply the `orcasonar-dev` unit                                                                        |
+| there is no `CDKToolkit` stack                                                | [bootstrap](#the-cdk-bootstrap) the account                                                           |
+| the signing keys do not answer 200                                            | check the pool ID; every token would be refused                                                       |
+| a name is taken                                                               | stop, and find out what owns it                                                                       |
 
-## Step 3: The stateful stack
+## Step 3: The stateful pipeline
 
-Deploy from a checkout of the commit you mean to run: `main` once merged, or a branch to try a change first. `/health`
-reports the commit, with `-dirty` when the checkout has uncommitted changes.
+The pipelines build what is pushed to `PIPELINE_BRANCH`, not your checkout. So push first, and deploy the toolchain
+stack from that same commit, with nothing uncommitted: the run that follows updates the pipeline to the pushed code,
+and would undo anything else.
 
 ```sh
 cd orcasonar
 corepack enable
 make install
 make check-all && make test-all && make cdk-synth   # lint, formatting, types; jest with cdk-nag; the app's tests
+git status --short --branch   # nothing to commit, and level with origin
 
 export AWS_PROFILE=umccr-intelligence-prod-admin AWS_REGION=ap-southeast-2
-pnpm cdk-stage list   # Dev/OrcaSonarStatefulStack (Dev-OrcaSonarStatefulStack), and the stateless one: check the names
-pnpm cdk-stage diff Dev/OrcaSonarStatefulStack --method template   # first deploy: every resource is new
-pnpm cdk-stage deploy Dev/OrcaSonarStatefulStack                   # review the IAM changes when asked, then answer y
+pnpm cdk-stateful list   # OrcaSonarStatefulStack, and …/Dev/OrcaSonarStatefulStack (Dev-OrcaSonarStatefulStack)
+pnpm cdk-stateful diff OrcaSonarStatefulStack     # first deploy: the pipeline, its roles, build projects and bucket
+pnpm cdk-stateful deploy OrcaSonarStatefulStack   # review the IAM changes when asked, then answer y
 ```
 
-Then check it:
+Name the toolchain stack, so that nothing else is selected. CodePipeline starts a run when it creates the pipeline; if
+none has started a minute later, start one with `aws codepipeline start-pipeline-execution --name OrcaSonarStateful`.
+Follow it:
+
+```sh
+aws codepipeline get-pipeline-state --name OrcaSonarStateful \
+  --query 'stageStates[].[stageName, latestExecution.status]' --output table
+```
+
+`Source`, `Build`, `UpdatePipeline` and `Dev` should each end `Succeeded`, and `Dev` creates
+`Dev-OrcaSonarStatefulStack`. The first `Source` is the first use of the shared connection from this account. If a
+stage fails, see [a pipeline run failed](runbook.md#a-pipeline-run-failed).
+
+Then check the stage stack:
 
 ```sh
 P=/orcasonar/dev
@@ -378,24 +430,27 @@ aws bedrock get-guardrail --guardrail-identifier \
   --query '[name, status, version]'                                                           # orcasonar-dev, READY
 ```
 
-## Step 4: The stateless stack
+## Step 4: The stateless pipeline
 
-Deploy it once the stateful stack is in place: its deploy fails while a `/orcasonar/dev/` parameter is missing, the
-stateful stack's or the unit's.
+Deploy it once the stateful pipeline's `Dev` has succeeded: the stateless stack's deploy fails while a
+`/orcasonar/dev/` parameter is missing, the stateful stack's or the unit's.
 
 ```sh
-pnpm cdk-stage diff Dev/OrcaSonarStatelessStack --method template
-pnpm cdk-stage deploy Dev/OrcaSonarStatelessStack
+pnpm cdk-stateless diff OrcaSonarStatelessStack
+pnpm cdk-stateless deploy OrcaSonarStatelessStack
+aws codepipeline get-pipeline-state --name OrcaSonarStateless \
+  --query 'stageStates[].[stageName, latestExecution.status]' --output table
 ```
 
-Besides the API, the deploy writes the API's alias record into `ccgcm.dev` in `umccr-dns-prod`: a custom resource
-(`cdk-cross-account-route53`) assumes the delegation role and upserts the record, and deletes it with the stack. Then
-check it from anywhere:
+Its stages are the stateful pipeline's, with `UnitAppTest` in `Build` and an `Assets` stage, which uploads the
+functions' code before `Dev` creates `Dev-OrcaSonarStatelessStack`. Besides the API, `Dev` writes the API's alias
+record into `ccgcm.dev` in `umccr-dns-prod`: a custom resource (`cdk-cross-account-route53`) assumes the delegation
+role and upserts the record, and deletes it with the stack. Then check it from anywhere:
 
 ```sh
 API=https://orcasonar.ccgcm.dev/api/v1
 dig +short orcasonar.ccgcm.dev                         # addresses, once the record has propagated
-curl -s "$API/health"                                  # {"status":"ok","version":"<commit>","stage":"dev"}
+curl -s "$API/health"                                  # {"status":"ok","version":"<pushed commit>","stage":"dev"}
 curl -s -o /dev/null -w '%{http_code}\n' -X POST "$API/search" \
   -H 'Content-Type: application/json' -d '{"query":"test"}'   # 401: every endpoint but /health needs a token
 curl -s https://orcasonar.ccgcm.dev/schema/openapi.json | head -c 60; echo   # {"openapi":"3.1.0",…
@@ -484,6 +539,9 @@ model agreements are accepted ([model access](#model-access)), it answers `unava
 
 ### The chat panel
 
+Do this once dev runs from `main`, not from a branch, so that the docs site calls a deployment that later deploys keep.
+Until then the panel calls old beta, `https://sonar.dev.umccr.org/api/v1`, so switch it before old beta is deleted.
+
 In `umccr/frontend-unimelb`, set `SONAR_API_URLS[AppStage.DEV]` in `lib/docs/infra/config.ts` to
 `https://orcasonar.ccgcm.dev/api/v1`, then deploy the docs hosting stack, which rewrites its `env.js` and Content
 Security Policy:
@@ -508,43 +566,128 @@ Not deployed yet. Prod runs in the same account at `orcasonar.ccgcm.org`, and wa
   stage needs a filter of its own, or one budget for the account; and the account's own budget, in
   infrastructure-unimelb's `root.hcl`, raised to leave room for prod's $50 Bedrock budget.
 
-Then add `PROD` to `DEPLOYED_STAGES` in `infrastructure/stage/config.ts`, check the [prerequisites](#step-1-prerequisites)
-and [pre-flight checks](#step-2-pre-flight-checks) with `/orcasonar/prod/`, and deploy `Prod/OrcaSonarStatefulStack`,
-then `Prod/OrcaSonarStatelessStack`, as in steps 3 and 4. The Claude model agreements need nothing more: they cover the
-account. `scripts/ingest-docs.sh` knows dev only, so it needs prod added before prod's documents.
+Then check the [prerequisites](#step-1-prerequisites) and [pre-flight checks](#step-2-pre-flight-checks) with
+`/orcasonar/prod/`, add `PROD` to `DEPLOYED_STAGES` in `infrastructure/stage/config.ts`, and merge. Each pipeline
+updates itself with a `Prod` stage after `Dev`, which opens with the `PromoteToProd` approval. Approve the stateful
+pipeline's first, and the stateless pipeline's once the stateful `Prod` has succeeded. An approval left for 60 minutes
+fails its run; `aws codepipeline start-pipeline-execution` starts the pipeline again. The Claude model agreements need
+nothing more: they cover the account. `scripts/ingest-docs.sh` knows dev only, so it needs prod added before prod's
+documents.
 
 In prod, the stateful stack's KMS key, buckets and table are retained if the stack is deleted, and the table has
 deletion protection.
 
+## Merging the migration
+
+Once only. Until `feat/migrate-umccr-intelligence` merges, the new pipelines build that branch, and the old pipelines,
+`UMCCR-OrcaSonarStateful` and `UMCCR-OrcaSonarStateless` in UMCCR's toolchain account, build `main`. Merged as it is,
+the branch would have the old pipelines deploy it to UMCCR's accounts, and leave the new ones building a branch that
+no longer moves. So the commit that merges sets `PIPELINE_BRANCH` to `main`: built from the branch, it makes each new
+pipeline update itself to build `main`, then restart from `main`. Before the merge, `main` still holds the old code,
+whose toolchain stacks aim at UMCCR's toolchain account, so the new pipelines wait at `Build` until the merge.
+
+1. **Stop the old pipelines**, with UMCCR's toolchain account's admin profile (`bastion-admin` here):
+
+   ```sh
+   for p in UMCCR-OrcaSonarStateful UMCCR-OrcaSonarStateless; do
+     aws codepipeline disable-stage-transition --pipeline-name "$p" --stage-name Build --transition-type Inbound \
+       --reason 'OrcaSonar moved to umccr-intelligence-prod' --profile bastion-admin --region ap-southeast-2
+   done
+   ```
+
+2. **Hold the new pipelines** the same way, in this account:
+
+   ```sh
+   for p in OrcaSonarStateful OrcaSonarStateless; do
+     aws codepipeline disable-stage-transition --pipeline-name "$p" --stage-name Build --transition-type Inbound \
+       --reason 'Waiting for the migration to merge'
+   done
+   ```
+
+3. **Set `PIPELINE_BRANCH` to `'main'`** in `infrastructure/stage/config.ts`, as the pull request's last commit, and
+   push. The runs it starts wait before `Build`.
+
+4. **Merge** the pull request.
+
+5. **Release the new pipelines**:
+
+   ```sh
+   for p in OrcaSonarStateful OrcaSonarStateless; do
+     aws codepipeline enable-stage-transition --pipeline-name "$p" --stage-name Build --transition-type Inbound
+   done
+   ```
+
+   Each waiting run builds the branch's last commit, updates its pipeline to build `main`, restarts, and deploys the
+   merged commit to dev. Then each pipeline's source is `main`, and `/health` reports the merged commit:
+
+   ```sh
+   for p in OrcaSonarStateful OrcaSonarStateless; do
+     aws codepipeline get-pipeline --name "$p" --query 'pipeline.stages[0].actions[0].configuration.BranchName'
+   done
+   curl -s https://orcasonar.ccgcm.dev/api/v1/health
+   ```
+
+6. **Point the chat panel at dev** ([the chat panel](#the-chat-panel)), before old beta goes.
+
+7. **Delete the old pipelines' toolchain stacks**, `OrcaSonarStatelessStack`, then `OrcaSonarStatefulStack`, in
+   UMCCR's toolchain account, by name, with `aws cloudformation delete-stack` and `bastion-admin`. Never with
+   `pnpm cdk-stateless destroy` or `pnpm cdk-stateful destroy`: on the merged `main`, those aim at this account. Their
+   artifact buckets are retained: empty and delete them too.
+
+8. **Delete old beta**, `UMCCR-OrcaSonarStatelessStack`, then `UMCCR-OrcaSonarStatefulStack`, in UMCCR's dev account,
+   with its admin profile (`dev` here), after emptying the stateful stack's buckets.
+
+Old prod, at `sonar.prod.umccr.org`, keeps serving docs.umccr.org until [prod](#step-7-prod) runs here.
+
 ## Later deploys
 
-Until the pipelines exist, every merge to `main` is deployed to dev by hand, so that `/health` reports the merged
-commit:
+A merge to `main` deploys itself: each pipeline whose files changed runs, and deploys to dev. With no notifications
+yet, check that the runs end `Succeeded`:
 
 ```sh
-cd orcasonar
-git switch main && git pull --ff-only
-make install && make test-all
-export AWS_PROFILE=umccr-intelligence-prod-admin AWS_REGION=ap-southeast-2
-pnpm cdk-stage diff 'Dev/*'
-pnpm cdk-stage deploy 'Dev/*'   # the stateful stack, then the stateless one
+for p in OrcaSonarStateful OrcaSonarStateless; do
+  aws codepipeline list-pipeline-executions --pipeline-name "$p" --max-items 1 --output text \
+    --query 'pipelineExecutionSummaries[0].[status, sourceRevisions[0].revisionId]'
+done
+curl -s https://orcasonar.ccgcm.dev/api/v1/health   # the merged commit, once the stateless pipeline has run
 ```
+
+If a run fails, see [a pipeline run failed](runbook.md#a-pipeline-run-failed). A change to both stacks starts both
+pipelines at once, and the stateless one can deploy first. If the stateless stack needs what the stateful change adds,
+merge the stateful change first.
 
 Changes that need care:
 
 - **The knowledge base or its data source**: some property changes replace the knowledge base, and a replacement starts
-  empty. Check the stateful diff for replacements before deploying. The scheduler starts a job only after a document
-  changes, so afterwards run `make ingest-dev`, or start a job by hand ([runbook](runbook.md#the-index-is-stale)).
-- **A table index**: CloudFormation moves on without waiting for a new index, so deploy the stateful stack alone, and
-  the stateless stack only once the index is `ACTIVE`:
+  empty. Before merging, check for replacements with `pnpm cdk-stage diff Dev/OrcaSonarStatefulStack`. The scheduler
+  starts a job only after a document changes, so afterwards run `make ingest-dev`, or start a job by hand
+  ([runbook](runbook.md#the-index-is-stale)).
+- **A table index**: CloudFormation moves on without waiting for a new index, so merge the stateful change alone, and
+  the stateless change only once the index is `ACTIVE`:
   `aws dynamodb describe-table --table-name OrcaSonarTable-dev --query 'Table.GlobalSecondaryIndexes[].[IndexName,IndexStatus]'`.
 - **The guardrail** and **models**: follow the runbook ([guardrail](guardrail.md#change-the-guardrail),
   [models](runbook.md#move-to-another-claude-model)).
+
+### By hand, in an emergency
+
+`pnpm cdk-stage` deploys the same stage stacks from your checkout, without a pipeline, when a pipeline cannot. The
+pipeline's next run deploys the branch over it, so push the same change too. `/health` reports your checkout's commit,
+with `-dirty` when it has uncommitted changes.
+
+```sh
+export AWS_PROFILE=umccr-intelligence-prod-admin AWS_REGION=ap-southeast-2
+pnpm cdk-stage list   # Dev/OrcaSonarStatefulStack (Dev-OrcaSonarStatefulStack), and the stateless one
+pnpm cdk-stage diff Dev/OrcaSonarStatelessStack
+pnpm cdk-stage deploy Dev/OrcaSonarStatelessStack
+```
 
 ## Verification checklist
 
 Before calling a stage done:
 
+- [ ] Both pipelines' last runs `Succeeded`, from `umccr/orcasonar` at `PIPELINE_BRANCH`, with no `Prod` stage until
+      prod is deployed. A push that changes only `docs/` starts neither; one that changes only `app/` starts only
+      `OrcaSonarStateless`.
 - [ ] `GET /health` answers 200 without a token, with the stage and the deployed commit as `version`; every other
       endpoint under `/api/v1` answers 401 without one.
 - [ ] `/schema/swagger-ui/` shows every endpoint in a browser, with no Content-Security-Policy errors in the console,
@@ -572,31 +715,45 @@ Before calling a stage done:
 
 ## Troubleshooting
 
-| Symptom                                                                                                                 | Likely cause                                                                                        | Fix                                                                                                              |
-| ----------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
-| The stateless deploy fails: parameter `/orcasonar/dev/...` not found                                                    | the stateful stack is not deployed, or the `orcasonar-dev` unit is not applied                      | [step 3](#step-3-the-stateful-stack), or [the unit](#the-terraform-units); then deploy again                     |
-| The stateless deploy fails on the API stage: no CloudWatch Logs role set for the account                                | API Gateway's account has no CloudWatch role                                                        | apply the `apigateway-account` unit                                                                              |
-| The custom domain fails: certificate                                                                                    | the certificate is not issued, not in ap-southeast-2, or does not cover the hostname                | [step 2](#step-2-pre-flight-checks)                                                                              |
-| The alias record fails (`ApiAlias`)                                                                                     | the delegation role does not trust this account, or may not write that record in the zone           | check `ApexCcgcmDevRoute53Role` in `umccr-dns-prod`; the failed deploy rolls back                                |
-| The knowledge base fails to create                                                                                      | permissions for the managed vector store and the Sonar key                                          | the stack event's reason                                                                                         |
-| A stage stack is in `ROLLBACK_COMPLETE`                                                                                 | its first deploy failed and rolled back; CloudFormation cannot update it                            | delete the stack, fix the cause, and deploy again                                                                |
-| `make ingest-dev` stops: cannot read `/orcasonar/dev/ingest-bucket-name`                                                | the stateful stack is not deployed, or the profile is another account                               | [step 3](#step-3-the-stateful-stack); check `AWS_PROFILE`                                                        |
-| `make ingest-dev` stops: uploading would delete more than half of a site's documents                                    | a site was restructured, or exported from the wrong checkout                                        | check the checkout; for a restructure, `ALLOW_MASS_DELETE=1`                                                     |
-| `/chat` answers `unavailable`, with `AccessDeniedException` in the logs                                                 | model access, or the budget action attached `BudgetDenyPolicy` to the chat role                     | step 1; the [runbook](runbook.md#spend-went-over-a-limit)                                                        |
-| `/chat` answers `unavailable`; the log's `detail` says "explicit deny in a service control policy"                      | the organisation's region policy refuses ap-southeast-4, where the `au.` profile sends some answers | [the region policy](#the-organisations-region-policy): an organisation administrator adds the exception          |
-| `/chat` answers `unavailable`; the log's `detail` says "not authorized to perform the required AWS Marketplace actions" | the account has not accepted the model's agreement                                                  | [model access](#model-access): an account administrator accepts it, once per model                               |
-| The browser blocks the chat with a CORS error                                                                           | the page's host is not in `DOCS_ORIGINS` or `PORTAL_ORIGINS` for the stage                          | `infrastructure/stage/config.ts`, in step with frontend-unimelb's `SONAR_API_URLS`                               |
-| Every call gets 401 with a fresh token                                                                                  | the token was issued to a client the authorizer does not allow, or by another pool                  | sign in on the stage's docs or portal host; the authorizer's log says why ([runbook](runbook.md#an-alarm-fired)) |
-| 403 from every call                                                                                                     | WAF blocked the address: the rate limit or a managed rule                                           | the web ACL's sampled requests in the console                                                                    |
-| `/audit/…` answers 403 to someone who should read it                                                                    | their token carries none of the stage's `AUDIT_GROUP`                                               | the [runbook](runbook.md#read-the-audit-log)                                                                     |
-| Documents are uploaded but never searchable                                                                             | the ingestion scheduler is not running, or the job failed                                           | the [runbook](runbook.md#the-index-is-stale)                                                                     |
+| Symptom                                                                                                                 | Likely cause                                                                                                                | Fix                                                                                                              |
+| ----------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| The stateless `Dev` fails: parameter `/orcasonar/dev/...` not found                                                     | the stateful pipeline has not deployed dev yet, or the `orcasonar-dev` unit is not applied                                  | [step 3](#step-3-the-stateful-pipeline), or [the unit](#the-terraform-unit); then retry the stage                |
+| The stateless deploy fails on the API stage: no CloudWatch Logs role set for the account                                | API Gateway's account has no CloudWatch role                                                                                | apply the `orcasonar-dev` unit                                                                                   |
+| The custom domain fails: certificate                                                                                    | the certificate is not issued, not in ap-southeast-2, or does not cover the hostname                                        | [step 2](#step-2-pre-flight-checks)                                                                              |
+| The alias record fails (`ApiAlias`)                                                                                     | the delegation role does not trust this account, or may not write that record in the zone                                   | check `ApexCcgcmDevRoute53Role` in `umccr-dns-prod`; the failed deploy rolls back                                |
+| The knowledge base fails to create                                                                                      | permissions for the managed vector store and the Sonar key                                                                  | the stack event's reason                                                                                         |
+| A stage stack is in `ROLLBACK_COMPLETE`                                                                                 | its first deploy failed and rolled back; CloudFormation cannot update it                                                    | delete the stack, fix the cause, and run the pipeline again ([runbook](runbook.md#a-pipeline-run-failed))        |
+| A pipeline's `Source` fails                                                                                             | the connection is not `AVAILABLE`, or the AWS Connector app may not read `umccr/orcasonar`                                  | [the GitHub connection](#the-github-connection)                                                                  |
+| A push starts no run                                                                                                    | it changed only files the pipeline ignores, or went to a branch other than `PIPELINE_BRANCH`                                | [the pipelines](#the-pipelines); `aws codepipeline start-pipeline-execution --name <pipeline>` runs one anyway   |
+| A pipeline changes back after a toolchain deploy                                                                        | the toolchain stack was deployed from a checkout other than the pushed commit, and `UpdatePipeline` restored the pushed one | push the change, then let the pipeline update itself                                                             |
+| `make ingest-dev` stops: cannot read `/orcasonar/dev/ingest-bucket-name`                                                | the stateful stack is not deployed, or the profile is another account                                                       | [step 3](#step-3-the-stateful-pipeline); check `AWS_PROFILE`                                                     |
+| `make ingest-dev` stops: uploading would delete more than half of a site's documents                                    | a site was restructured, or exported from the wrong checkout                                                                | check the checkout; for a restructure, `ALLOW_MASS_DELETE=1`                                                     |
+| `/chat` answers `unavailable`, with `AccessDeniedException` in the logs                                                 | model access, or the budget action attached `BudgetDenyPolicy` to the chat role                                             | step 1; the [runbook](runbook.md#spend-went-over-a-limit)                                                        |
+| `/chat` answers `unavailable`; the log's `detail` says "explicit deny in a service control policy"                      | the organisation's region policy refuses ap-southeast-4, where the `au.` profile sends some answers                         | [the region policy](#the-organisations-region-policy): an organisation administrator adds the exception          |
+| `/chat` answers `unavailable`; the log's `detail` says "not authorized to perform the required AWS Marketplace actions" | the account has not accepted the model's agreement                                                                          | [model access](#model-access): an account administrator accepts it, once per model                               |
+| The browser blocks the chat with a CORS error                                                                           | the page's host is not in `DOCS_ORIGINS` or `PORTAL_ORIGINS` for the stage                                                  | `infrastructure/stage/config.ts`, in step with frontend-unimelb's `SONAR_API_URLS`                               |
+| Every call gets 401 with a fresh token                                                                                  | the token was issued to a client the authorizer does not allow, or by another pool                                          | sign in on the stage's docs or portal host; the authorizer's log says why ([runbook](runbook.md#an-alarm-fired)) |
+| 403 from every call                                                                                                     | WAF blocked the address: the rate limit or a managed rule                                                                   | the web ACL's sampled requests in the console                                                                    |
+| `/audit/…` answers 403 to someone who should read it                                                                    | their token carries none of the stage's `AUDIT_GROUP`                                                                       | the [runbook](runbook.md#read-the-audit-log)                                                                     |
+| Documents are uploaded but never searchable                                                                             | the ingestion scheduler is not running, or the job failed                                                                   | the [runbook](runbook.md#the-index-is-stale)                                                                     |
 
 ## Teardown
 
 Only to remove a deployment. In prod, the stateful stack retains the key, the buckets and the table, which also has
 deletion protection; remove those by hand only after a deliberate decision.
 
-1. **The stage stacks**, the stateless stack first, because it uses the stateful stack's resources:
+1. **The pipelines** first, or the next push deploys the stage stacks again. Deleting a pipeline leaves the stage
+   stacks it deployed.
+
+   ```sh
+   pnpm cdk-stateless destroy OrcaSonarStatelessStack
+   pnpm cdk-stateful destroy OrcaSonarStatefulStack
+   ```
+
+   Each pipeline's artifact bucket is retained, named after its toolchain stack in lower case
+   (`aws s3 ls | grep -i 'orcasonarstate.*artifact'`): empty it, every object version included, and delete it.
+
+2. **The stage stacks**, the stateless stack first, because it uses the stateful stack's resources:
 
    ```sh
    pnpm cdk-stage destroy 'Dev/*'   # the stateless stack, then the stateful one
@@ -606,10 +763,11 @@ deletion protection; remove those by hand only after a deliberate decision.
    CloudFormation cannot delete a bucket that holds objects. The KMS key is scheduled for deletion, and its alias
    removed. The custom resource deletes the API's alias record from `ccgcm.dev`.
 
-2. **The Terraform units**: `../../tg destroy` in `orcasonar-dev`. `apigateway-account` is the account's, so leave it
-   unless nothing else in the account needs API Gateway logs.
+3. **The Terraform unit**: `../../tg destroy` in `orcasonar-dev`. It also removes API Gateway's CloudWatch role, which
+   every API in the account logs through: if prod runs, first move that role to a unit of its own (see
+   `umccr-intelligence/README.md`).
 
-3. **The docs side**: point `SONAR_API_URLS` elsewhere in frontend-unimelb, or its chat panel reports that it cannot
+4. **The docs side**: point `SONAR_API_URLS` elsewhere in frontend-unimelb, or its chat panel reports that it cannot
    answer.
 
 The old deployment in the UMCCR accounts is retired separately, by stack name, never with these commands, which aim at
