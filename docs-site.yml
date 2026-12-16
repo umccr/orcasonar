@@ -1,9 +1,13 @@
-# Published site: https://docs.umccr.org/orcasonar/ (UMCCR sign-in required).
+# Published sites, built from main with docs-toolkit v1; this repository needs no workflow for either:
 #
-# A push to main that changes docs/ or this file is built and published by the docs.umccr.org platform
-# (umccr/docs-platform) with docs-toolkit v1; this repository needs no workflow for it. Only docs/ is published. A link
-# from it to the code, such as ../app/schema/openapi.yaml, points at the file on GitHub, and every link, to a page or
-# a heading, is checked. See README.md, "Published site".
+# - https://docs.ccgcm.dev/orcasonar/ (sign-in required), published by hand with umccr/frontend-unimelb's
+#   `make publish-dev`, from the orcasonar/main checkout. `make ingest-dev` here exports the same pages for the
+#   knowledge base.
+# - https://docs.umccr.org/orcasonar/ (UMCCR sign-in required): the docs.umccr.org platform (umccr/docs-platform) keeps
+#   publishing each push to main that changes docs/ or this file, until that site is retired.
+#
+# Only docs/ is published. A link from it to the code, such as ../app/schema/openapi.yaml, points at the file on
+# GitHub, and every link, to a page or a heading, is checked. See README.md, "Published site".
 slug: orcasonar
 title: OrcaSonar
 description: 'The service behind the chat panel: its design, API, deployment and operation.'

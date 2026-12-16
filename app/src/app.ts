@@ -3,7 +3,6 @@ import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import { streamSSE } from 'hono/streaming';
 import { z } from 'zod';
-import type { ErrorCode } from './lib/errors';
 import { ApiError, errorDetail, invalidRequest } from './lib/errors';
 import { newId } from './lib/ids';
 import type { Place } from './lib/pages';
@@ -43,8 +42,8 @@ export interface AppDeps extends Omit<ChatDeps, 'budget' | 'answerer'> {
   /** Only the chat function has a model; the query function never builds one. */
   readonly answerer: () => ChatDeps['answerer'];
   /**
-   * Who may read the audit log: the Cognito group whose members may, or `*` for every signed-in caller. Without one,
-   * no one may.
+   * Who may read the audit log: the Cognito groups whose members may, comma-separated, such as `admin,devs`, or `*`
+   * for every signed-in caller. Without one, no one may.
    */
   readonly auditGroup?: string;
   /** Local development only: a caller to assume when no authorizer ran. */
@@ -244,6 +243,13 @@ const fromListCursor = (cursor: string, limits: { days: number; id: RegExp }) =>
  */
 const noStore = (c: Context<Env>) => c.header('Cache-Control', 'no-store');
 
+/** The groups an audit group setting names: `admin,devs` is two; unset, empty or only commas, none. */
+export const auditGroupsOf = (setting: string | undefined): string[] =>
+  (setting ?? '')
+    .split(',')
+    .map((group) => group.trim())
+    .filter(Boolean);
+
 /** The caller the authorizer verified. API Gateway passes its context as `requestContext.authorizer`. */
 const callerFrom = (c: Context<Env>, devCaller?: Caller): Caller => {
   const context = c.env?.requestContext?.authorizer;
@@ -291,7 +297,7 @@ export const createApp = (deps: AppDeps) => {
    * An exchange that got no answer goes in the audit log as `failed`, with the code the client saw. An entry that
    * cannot be saved is logged, and changes nothing for the client.
    */
-  const auditFailure = async (request: ChatRequest, code: ErrorCode): Promise<void> => {
+  const auditFailure = async (request: ChatRequest, failure: ApiError): Promise<void> => {
     try {
       await deps.audit.put({
         exchangeId: request.exchangeId,
@@ -303,7 +309,8 @@ export const createApp = (deps: AppDeps) => {
         question: request.question,
         sites: request.sites,
         outcome: 'failed',
-        errorCode: code,
+        errorCode: failure.code,
+        ...(failure.type ? { errorType: failure.type } : {}),
       });
     } catch (saving) {
       deps.log({
@@ -333,21 +340,27 @@ export const createApp = (deps: AppDeps) => {
       outcome,
       exchangeId: request.exchangeId,
       code: failure.code,
-      ...(error instanceof ApiError ? {} : errorDetail(error, [request.question])),
+      // An error of ours with a type says why in its type, message and details, none of which hold the question.
+      ...(error instanceof ApiError
+        ? error.type
+          ? { error: error.type, detail: error.message, details: error.details }
+          : {}
+        : errorDetail(error, [request.question])),
     });
-    await auditFailure(request, failure.code);
+    await auditFailure(request, failure);
     return failure;
   };
 
   /**
-   * The audit log holds everyone's questions with their emails, so only members of the audit group may read it, or,
-   * where the group is `*`, every signed-in caller. Each read is logged with who read it, and never with what it
+   * The audit log holds everyone's questions with their emails, so only members of an audit group may read it, or,
+   * where the setting is `*`, every signed-in caller. Each read is logged with who read it, and never with what it
    * returned.
    */
+  const auditGroups = auditGroupsOf(deps.auditGroup);
+  const auditOpen = auditGroups.length === 1 && auditGroups[0] === '*';
   const auditorFrom = (c: Context<Env>): Caller => {
     const caller = callerFrom(c, deps.devCaller);
-    const group = deps.auditGroup;
-    if (group !== '*' && (!group || !caller.groups?.includes(group))) {
+    if (!auditOpen && !auditGroups.some((group) => caller.groups?.includes(group))) {
       throw new ApiError(403, 'forbidden', 'Only OrcaSonar administrators can read the audit log.');
     }
     return caller;
@@ -393,7 +406,7 @@ export const createApp = (deps: AppDeps) => {
           await stream
             .writeSSE({
               event: 'error',
-              data: JSON.stringify({ code: failure.code, message: failure.message }),
+              data: JSON.stringify(failure.body().error),
             })
             .catch(() => undefined);
         }

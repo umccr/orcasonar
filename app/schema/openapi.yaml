@@ -8,8 +8,10 @@ info:
     "message"}}`. Answers are Markdown that cites sources as `[n]`; titles and snippets are plain text. Clients must
     never insert any of them into a page as HTML.
 servers:
-  - url: https://sonar.prod.umccr.org/api/v1
-  - url: https://sonar.dev.umccr.org/api/v1
+  - url: https://orcasonar.ccgcm.dev/api/v1
+    description: Dev
+  - url: https://orcasonar.ccgcm.org/api/v1
+    description: Prod, not deployed yet
 security:
   - cognitoIdToken: []
 paths:
@@ -19,7 +21,8 @@ paths:
       description: |
         With `Accept: text/event-stream` the answer streams as server-sent events, in this order: `meta`
         (`{exchangeId, conversationId}`), `delta` (`{text}`, repeated), `citations` (an array of citations), `done`
-        (`{usage, costUsd}`). An `error` event (`{code, message}`) ends the stream early. Otherwise the response is one
+        (`{usage, costUsd}`). An `error` event (`{code, message}`, with `type` and `details` for some errors) ends the
+        stream early. Otherwise the response is one
         JSON object. Pass `conversationId` from a previous answer to ask a follow-up. The answer is Markdown, and `[n]`
         in it cites the citation whose `ref` is n.
       requestBody:
@@ -152,11 +155,10 @@ paths:
     get:
       summary: The audit log, newest first (administrators only)
       description: |
-        Who asked what, and how it was answered: answered, not-covered and failed exchanges, kept 30 days. In prod,
-        only members of the audit group (`admin` in the data-portal user pool) may read it, and anyone else gets
-        `403`; in beta, for now, any accepted token may. To read
-        the next page, pass `nextCursor` as `cursor` with the same filters: the cursor keeps the window, so `from` and
-        `to` are not needed again.
+        Who asked what, and how it was answered: answered, not-covered and failed exchanges, kept 30 days. Only
+        members of the stage's audit groups may read it, `admin` in prod and `admin` or `devs` in dev, and anyone else
+        gets `403`. To read the next page, pass `nextCursor` as `cursor` with the same filters: the cursor keeps the
+        window, so `from` and `to` are not needed again.
       parameters:
         - { $ref: '#/components/parameters/From' }
         - { $ref: '#/components/parameters/To' }
@@ -276,14 +278,16 @@ paths:
                 properties:
                   status: { type: string, enum: [ok] }
                   version: { type: string, description: 'The deployed commit, short SHA' }
-                  stage: { type: string, enum: [beta, prod] }
+                  stage: { type: string, enum: [dev, prod] }
 components:
   securitySchemes:
     cognitoIdToken:
       type: http
       scheme: bearer
       bearerFormat: JWT
-      description: A Cognito ID token from the data-portal user pool, issued to an allowed app client.
+      description: |
+        A Cognito ID token from the stage's `ccgcm-auth-<stage>` user pool, issued to an allowed app client: the docs
+        site's or the portal's.
   parameters:
     From:
       name: from
@@ -474,6 +478,11 @@ components:
         caller: { $ref: '#/components/schemas/AuditCaller' }
         outcome: { $ref: '#/components/schemas/AuditOutcome' }
         errorCode: { type: string, description: 'Why a failed exchange failed, as an error code' }
+        errorType:
+          {
+            type: string,
+            description: "The error's type, for a failure that has one, such as `model-declined`",
+          }
         question: { type: string }
         answerPreview:
           { type: string, description: 'The start of the answer, up to 280 characters' }
@@ -491,6 +500,7 @@ components:
         caller: { $ref: '#/components/schemas/AuditCaller' }
         outcome: { $ref: '#/components/schemas/AuditOutcome' }
         errorCode: { type: string }
+        errorType: { type: string }
         question: { type: string }
         sites: { type: array, items: { type: string } }
         answer: { type: string, description: 'Markdown, as the reader saw it' }
@@ -610,3 +620,19 @@ components:
                 - unavailable
                 - internal
             message: { type: string }
+            type:
+              type: string
+              description: >-
+                What went wrong within the code, where a client may want to tell it apart. `model-declined`: the
+                model's safety checks declined the question, and asking it in other words may help. `answer-empty`:
+                the model stopped before writing any of the answer.
+              enum:
+                - model-declined
+                - answer-empty
+            details:
+              type: object
+              description: >-
+                Facts about the error, with `type`: the answering model (`model`), Bedrock's stop reason
+                (`stopReason`) and, for an answer that reached its length limit, the limit (`maxTokens`).
+              additionalProperties:
+                oneOf: [{ type: string }, { type: integer }]

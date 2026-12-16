@@ -2,12 +2,18 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parse } from 'yaml';
 import { ROUTES } from './app';
-import type { ErrorCode } from './lib/errors';
+import type { ErrorCode, ErrorType } from './lib/errors';
 
 const spec = parse(readFileSync(join(__dirname, '..', 'schema', 'openapi.yaml'), 'utf8')) as {
   paths: Record<string, Record<string, { security?: unknown[] }>>;
   components: {
-    schemas: { Error: { properties: { error: { properties: { code: { enum: string[] } } } } } };
+    schemas: {
+      Error: {
+        properties: {
+          error: { properties: { code: { enum: string[] }; type: { enum: string[] } } };
+        };
+      };
+    };
   };
 };
 
@@ -43,5 +49,10 @@ describe('OpenAPI contract', () => {
       'internal',
     ];
     expect(spec.components.schemas.Error.properties.error.properties.code.enum).toEqual(codes);
+  });
+
+  test('lists every error type the app can return', () => {
+    const types: ErrorType[] = ['model-declined', 'answer-empty'];
+    expect(spec.components.schemas.Error.properties.error.properties.type.enum).toEqual(types);
   });
 });

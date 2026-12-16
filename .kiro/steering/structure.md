@@ -27,18 +27,20 @@ orcasonar/
 │       ├── config/env.ts         # the functions' environment, parsed with zod
 │       ├── lib/                  # error shape (errors.ts), log lines (log.ts), IDs (ids.ts), Melbourne time (time.ts)
 │       └── testing/fakes.ts      # in-memory implementations, sample passages, a scripted answer
-├── bin/deploy.ts                 # CDK app: one toolchain stack per run, chosen by -c deployMode=stateful|stateless
+├── bin/deploy.ts                 # CDK app, by -c deployMode=stage|stateful|stateless
 ├── infrastructure/
-│   ├── environments.ts           # accounts: beta (dev), prod, toolchain
-│   ├── shared/                   # platform.ts (accounts, shared SSM names, OrcaUI hosts), git-commit.ts
+│   ├── environments.ts           # each stage's account and the pipelines': all umccr-intelligence-prod
+│   ├── shared/                   # platform.ts (the account, the platform's SSM names), git-commit.ts
 │   ├── stage/
-│   │   ├── config.ts             # per-stage settings: origins, models, budget, access logs, alert emails
-│   │   ├── constants.ts          # names both stacks share: SSM parameters, docs/ prefix, publisher role
+│   │   ├── config.ts             # per-stage settings: stages, stack names, origins, clients, models, budget
+│   │   ├── constants.ts          # names per stage: SSM parameters, key alias, metric namespace; docs/ prefix
+│   │   ├── stage-stacks.ts       # a stage's two stacks, for pnpm cdk-stage and the pipelines
 │   │   ├── stateful-stack.ts     # KMS key, buckets, table, knowledge base, guardrail
 │   │   ├── stateless-stack.ts    # API, WAF, authorizer, functions, ingestion schedule, alarms, budget
 │   │   └── api-docs.ts           # OpenAPI JSON and Swagger UI served by API Gateway
-│   └── toolchain/                # the two CodePipelines (deployment-pipeline.ts, stateful/stateless stacks)
-├── test/                         # Jest: stage stacks with cdk-nag, toolchain stacks, pipeline construct
+│   └── toolchain/                # the two CodePipelines, OrcaSonarStateful and OrcaSonarStateless
+├── scripts/ingest-docs.sh        # make ingest-dev: export the docs with docs-toolkit and upload them
+├── test/                         # Jest: stage stacks with cdk-nag, cdk-stage, toolchain, pipeline construct
 ├── docs/                         # project, tech, design, architecture, api, deploy, runbook
 └── .github/workflows/pr-tests.yml
 ```
@@ -57,4 +59,4 @@ orcasonar/
 - **Per-stage settings** go in `infrastructure/stage/config.ts`, and names both stacks share in `constants.ts`, never
   inline in a stack.
 - **Anything that holds data** goes in the stateful stack; everything else in the stateless stack. The stateless stack
-  finds stateful resources through SSM parameters under `/orcasonar/`.
+  finds stateful resources through SSM parameters under `/orcasonar/<stage>/`.

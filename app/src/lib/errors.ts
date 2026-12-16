@@ -1,4 +1,6 @@
-/** Every error the API returns has this shape: `{"error": {"code", "message"}}`. */
+/**
+ * Every error the API returns has this shape: `{"error": {"code", "message"}}`, and some also carry `type` and `details`.
+ */
 
 export type ErrorCode =
   | 'invalid-request'
@@ -9,18 +11,36 @@ export type ErrorCode =
   | 'unavailable'
   | 'internal';
 
+/**
+ * What went wrong within a code, where a client may want to tell it apart: `model-declined` when the model's safety
+ * checks declined the question, and `answer-empty` when the model stopped before writing any of the answer.
+ */
+export type ErrorType = 'model-declined' | 'answer-empty';
+
+/** Facts about an error that a client may see. Never an AWS error's message, which names accounts and resources. */
+export type ErrorDetails = Readonly<Record<string, string | number>>;
+
 export class ApiError extends Error {
   constructor(
     readonly status: 400 | 401 | 403 | 404 | 500 | 503,
     readonly code: ErrorCode,
-    message: string
+    message: string,
+    readonly type?: ErrorType,
+    readonly details?: ErrorDetails
   ) {
     super(message);
     this.name = 'ApiError';
   }
 
   body() {
-    return { error: { code: this.code, message: this.message } };
+    return {
+      error: {
+        code: this.code,
+        message: this.message,
+        ...(this.type ? { type: this.type } : {}),
+        ...(this.details ? { details: this.details } : {}),
+      },
+    };
   }
 }
 

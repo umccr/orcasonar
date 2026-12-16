@@ -31,24 +31,25 @@ no content, word or prompt-attack filters.
 
 ## Limits and cost
 
-- The grounding check refuses a query over 1,000 characters with a `ValidationException` (dev, 2026-11-20), so `/chat`
-  takes 1,000 and Search 2,000.
+- The grounding check refuses a query over 1,000 characters with a `ValidationException` (UMCCR's dev account,
+  2026-11-20), so `/chat` takes 1,000 and Search 2,000.
 - Each policy bills per 1,000 characters it checks. The chat function prices every checked character at all three paid
   policies (`GUARDRAIL_USD_PER_TEXT_UNIT`), an upper bound; rates are in
   [design.md](design.md#cost-and-keeping-it-under-50-a-month).
 
 ## Change the guardrail
 
-A policy change publishes a new version and writes it to `/orcasonar/guardrail-version`, which chat functions read every
-five minutes. The old version stays as their fallback until the next stateless deploy.
+A policy change publishes a new version and writes it to `/orcasonar/<stage>/guardrail-version`, which chat functions
+read every five minutes. The old version stays as their fallback until the next stateless deploy.
 
 1. Change the policies in `stateful-stack.ts`, and the table above.
-2. Deploy the stateful stack, then the stateless one; in prod, approve the stateful pipeline first.
-3. Run the tests below in beta, and compare answers on `eval-set/` ([runbook](runbook.md#read-the-records)).
+2. Merge: the stateful pipeline deploys the new version to dev ([later deploys](deploy.md#later-deploys)), and chat
+   functions pick it up within five minutes.
+3. Run the tests below in dev, and compare answers on `eval-set/` ([runbook](runbook.md#read-the-records)).
 4. Delete old versions, which count towards a quota:
 
    ```sh
-   G_ID=$(aws ssm get-parameter --name /orcasonar/guardrail-id --query Parameter.Value --output text)
+   G_ID=$(aws ssm get-parameter --name /orcasonar/dev/guardrail-id --query Parameter.Value --output text)
    aws bedrock list-guardrails --guardrail-identifier "$G_ID" --query 'guardrails[].version'
    aws bedrock delete-guardrail --guardrail-identifier "$G_ID" --guardrail-version <old version>
    ```
@@ -57,13 +58,13 @@ five minutes. The old version stays as their fallback until the next stateless d
 
 Ask the questions below in either place:
 
-- **The console**, [portal.dev.umccr.org/orcasonar/chat](https://portal.dev.umccr.org/orcasonar/chat): paste each
-  question. A turn shows its sources, and "No model call" when no tokens were used.
-- **The command line**, with a token from a signed-in page (`copy(await window.umccrDocsAuth.getIdToken())` in the
-  browser console):
+- **The OrcaSonar Console**, once it runs on portal.ccgcm.dev against this API: paste each question. A turn shows its
+  sources, and "No model call" when no tokens were used.
+- **The command line**, with a token from a signed-in page on docs.ccgcm.dev
+  (`copy(await window.umccrDocsAuth.getIdToken())` in the browser console):
 
   ```sh
-  API=https://sonar.dev.umccr.org/api/v1
+  API=https://orcasonar.ccgcm.dev/api/v1
   read -rs TOKEN
   ask() { curl -s "$API/chat" -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
     -d "$(jq -nc --arg q "$1" '{query: $q}')" |

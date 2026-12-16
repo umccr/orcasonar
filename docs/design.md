@@ -1,8 +1,9 @@
 # OrcaSonar design
 
 The decisions behind OrcaSonar and the reasons for them, with its diagrams and costs. Designed on 2026-10-09, with
-prices and AWS details checked on 2026-10-08 and 2026-10-09. What is deployed is in [architecture.md](architecture.md)
-and the API in [api.md](api.md).
+prices and AWS details checked on 2026-10-08 and 2026-10-09, and revised on 2026-12-15 for the move to UniMelb's
+`umccr-intelligence-prod` account. What is deployed is in [architecture.md](architecture.md) and the API in
+[api.md](api.md).
 
 Related, in `umccr/docs-platform`: the
 [docs.umccr.org platform design](https://github.com/umccr/docs-platform/blob/main/docs/design/docs.umccr.org%20Platform%20Design.md)
@@ -12,14 +13,15 @@ and [ADR-0007, chat through OrcaSonar](https://github.com/umccr/docs-platform/bl
 
 | Topic          | Decision, and why                                                                                                                                                                                                                                          |
 | -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Repository     | `umccr/orcasonar`, with two pipelines, one per stack.                                                                                                                                                                                                      |
-| Address        | `sonar.<stage>.umccr.org`; `sonar.umccr.org` can follow if a page for people ever lives there.                                                                                                                                                             |
+| Repository     | `umccr/orcasonar`, with two pipelines in the same account, one per stack.                                                                                                                                                                                  |
+| Account        | UniMelb's `umccr-intelligence-prod`, for both stages, so every name that must be unique in an account carries the stage: the stacks, SSM parameters, the key alias, the API and the metric namespace. No VPC: nothing in the stacks needs one.             |
+| Address        | `orcasonar.ccgcm.dev` for dev and `orcasonar.ccgcm.org` for prod, beside the docs sites and the portal. It was `sonar.<stage>.umccr.org` in UMCCR's accounts.                                                                                              |
 | API            | A regional API Gateway REST API, because the HTTP APIs OrcaBus services use cannot stream and stop at 30 seconds. Versioned under `/api/v1`, so `/api/v2` can sit beside it, and every error has one shape, API Gateway's own included ([api.md](api.md)). |
-| Callers        | Cognito ID tokens, the way the portal calls OrcaBus, from named clients only: `docs-app`, OrcaUI's and, in beta, `localhost`. Not OrcaBus's whole list, which includes a client for machine tokens: machine callers wait for caps of their own.            |
+| Callers        | Cognito ID tokens from the stage's `ccgcm-auth-<stage>` pool, from named clients only: the docs site's `ccgcm-docs-<stage>` and the portal's `ccgcm-portal-<stage>`. The pool's other clients are refused, and machine callers wait for caps of their own. |
 | API docs       | Swagger UI and the contract served on each stage, as the OrcaBus services serve theirs.                                                                                                                                                                    |
 | Sources        | UMCCR documentation only. Databases and APIs for real data come later, each as its own data source with its own access rules.                                                                                                                              |
 | Knowledge base | A Bedrock managed knowledge base, serverless and pay per use, in its default configuration: managed embeddings, hybrid search and the managed reranker.                                                                                                    |
-| Model          | Claude Sonnet 5 through the Australian cross-Region profile; Haiku 4.5 is allowed too, if its answers are good enough.                                                                                                                                     |
+| Model          | Claude Haiku 5.5 through the Australian cross-Region profile; Sonnet 5.5 is allowed too, as the step up if Haiku's answers are not good enough.                                                                                                            |
 | `doc_id`       | `<slug>:<path>`, such as `platform:onboarding`, so citations, `/documents/{id}` and docs links agree.                                                                                                                                                      |
 
 ## The name
@@ -32,21 +34,21 @@ notetaker) and Orcasound, an existing orca hydrophone project.
 
 ## At a glance
 
-Callers reach OrcaSonar only through the API, and only the docs site pipeline writes into it.
+Callers reach OrcaSonar only through the API, and only `make ingest-dev` writes into it.
 [architecture.md](architecture.md#components) describes each part.
 
 ```mermaid
 flowchart TB
-    panel["Docs chat panel on docs.umccr.org,<br/>OrcaUI: the reader's ID token"]
-    later["Later: portal apps,<br/>AI agents, scripts"]
+    panel["Docs chat panel on docs.ccgcm.dev,<br/>portal apps: the reader's ID token"]
+    later["Later: machine clients,<br/>AI agents, scripts"]
 
     subgraph stateless["OrcaSonarStatelessStack"]
-        waf["AWS WAF<br/>managed rules, rate limit"] --> api["API Gateway REST API<br/>sonar.#lt;stage#gt;.umccr.org"]
+        waf["AWS WAF<br/>managed rules, rate limit"] --> api["API Gateway REST API<br/>orcasonar.ccgcm.dev"]
         api -- "no token needed" --> mock["Mock integrations<br/>/api/v1/health, /schema/*"]
         api -- "verify the token" --> authz["Lambda authorizer<br/>Cognito ID token"]
         api -- "token routes" --> chat["Chat Lambda<br/>POST /chat, streamed"]
         api -- "token routes" --> query["Query Lambda<br/>/search, /documents, /feedback,<br/>/chat/history"]
-        api -- "token routes,<br/>admin group only" --> audit["Audit Lambda<br/>/audit/*"]
+        api -- "token routes,<br/>audit groups only" --> audit["Audit Lambda<br/>/audit/*"]
     end
 
     subgraph stateful["OrcaSonarStatefulStack, under the Sonar KMS key"]
@@ -57,8 +59,8 @@ flowchart TB
         guardrail["Guardrail"]
     end
 
-    claude["Claude Sonnet 5 on Bedrock<br/>au. profile: Sydney and Melbourne"]
-    publish["Docs site pipeline<br/>publish steps, as docs-publisher"]
+    claude["Claude Haiku 5.5 on Bedrock<br/>au. profile: Sydney and Melbourne"]
+    publish["make ingest-dev<br/>export-kb, then aws s3 sync"]
 
     panel -- "HTTPS" --> waf
     later -.-> waf
@@ -81,7 +83,7 @@ everything else needs the authorizer's approval before a function runs.
 
 ```mermaid
 flowchart TD
-    request["A request to sonar.#lt;stage#gt;.umccr.org"] --> waf{"AWS WAF: bad reputation,<br/>bad input or over the rate limit?"}
+    request["A request to orcasonar.ccgcm.dev"] --> waf{"AWS WAF: bad reputation,<br/>bad input or over the rate limit?"}
     waf -- yes --> blocked["403, blocked"]
     waf -- no --> route{"Which route?"}
     route -- "OPTIONS, CORS preflight<br/>GET /api/v1/health<br/>GET /schema/swagger-ui/<br/>GET /schema/openapi.json" --> mock["API Gateway answers from a mock integration:<br/>a fixed body; no function runs"]
@@ -122,7 +124,7 @@ sequenceDiagram
     Gateway->>Chat: invoke, with response streaming
     Chat->>Table: hold the most an answer can cost against the caller's spend today and the month's
     opt the first answer over the caller's daily cap, or over 95% of the month's budget
-        Chat->>Chat: log over-limit, which an alarm posts to the alerts Slack channel
+        Chat->>Chat: log over-limit, which an alarm counts
     end
     Chat-->>Panel: event: meta {exchangeId, conversationId}
     Chat->>Table: the conversation's last 6 turns
@@ -144,14 +146,15 @@ sequenceDiagram
 
 ## Ingestion
 
-OrcaSonar reads neither GitHub nor docs.umccr.org: each site's publish uploads its pages to the ingest bucket, and
-OrcaSonar indexes whatever is there. Ingestion jobs on one data source cannot overlap, and many sites can publish at
-once, so a scheduled check starts one job at a time rather than one per publish. A push is usually searchable within
-about 20 minutes. [architecture.md](architecture.md#ingestion) has the mechanism and the metadata format.
+OrcaSonar reads neither GitHub nor the docs sites: `make ingest-dev` exports each site's pages from its checkout and
+uploads them to the ingest bucket, and OrcaSonar indexes whatever is there. Ingestion jobs on one data source cannot
+overlap, and an upload changes many objects, so a scheduled check starts one job at a time rather than one per change.
+An upload is usually searchable within about 20 minutes. Later, a pipeline that each docs repository starts will
+upload instead. [architecture.md](architecture.md#ingestion) has the mechanism and the metadata format.
 
 ```mermaid
 flowchart TB
-    build["Docs site build<br/>export-kb, after the strict build"] --> publish["Publish step<br/>as docs-publisher, one site"]
+    build["make ingest-dev<br/>export-kb from each checkout's HEAD"] --> publish["aws s3 sync, one site<br/>links pointed at docs.ccgcm.dev"]
     publish -- "put and delete<br/>docs/#lt;slug#gt;/…md and .metadata.json" --> bucket[("Ingest bucket<br/>versioned, Sonar key")]
     bucket -. "EventBridge: object created<br/>or deleted under docs/" .-> mark["Ingest mark Lambda"]
     mark -- "mark stale, with the change's event ID" --> flag[("Sonar table<br/>stale mark, started job")]
@@ -174,10 +177,10 @@ AWS-managed storage, encrypted with our key, rather than in a resource in our ac
 Making it enforceable rather than a default:
 
 1. **No data kept by Bedrock.** Set the account's Bedrock data-retention mode to `none` in ap-southeast-2, with an SCP
-   that stops anyone changing it, so models that require retention refuse to run. It is `inherit` in dev: an
-   organisation administrator's decision.
-2. **Only the models we chose.** The chat role may stream only from the `au.` profiles for Sonnet 5 and Haiku 4.5, and
-   the models behind them in Sydney and Melbourne.
+   that stops anyone changing it, so models that require retention refuse to run. It is `inherit` in
+   `umccr-intelligence-prod`: an organisation administrator's decision.
+2. **Only the models we chose.** The chat role may stream only from the `au.` profiles for Haiku 5.5 and Sonnet 5.5,
+   and the models behind them in Sydney and Melbourne.
 3. **No outside sources.** Only the ingest bucket feeds the knowledge base, and nothing outside AWS is called.
 4. **No anonymous access.** Every route that reaches a function needs a token. A WAF allowlist of university and VPN
    ranges is the middle option before a private API, though it blocks readers at home without the VPN.
@@ -192,29 +195,29 @@ embedding model run in Sydney. That gives up the managed reranker and hybrid sea
 
 ## Cost, and keeping it under $50 a month
 
-Model tokens are almost the whole bill. After about $2 a month of fixed costs, $48 is left for questions: about $1.60
+Answers are almost the whole bill. After about $2 a month of fixed costs, $48 is left for questions: about $1.60
 a day.
 
-| Item                                              | Price                                                                                  |
-| ------------------------------------------------- | -------------------------------------------------------------------------------------- |
-| Claude Sonnet 5, `au.` profile                    | $2.20 per million input tokens, $11 per million output tokens                          |
-| Claude Haiku 4.5, `au.` profile                   | $1.10 per million input tokens, $5.50 per million output tokens                        |
-| Knowledge base                                    | $0.001 per retrieval; storage $5 per GB-month (well under $1 for the docs)             |
-| Guardrail                                         | $0.10 to $0.15 per 1,000 text units, per policy; a text unit is up to 1,000 characters |
-| Lambda, API Gateway, WAF, DynamoDB, records, logs | a few dollars a month together; WAF's web ACL and rules are most of it                 |
+| Item                                              | Price                                                                                                |
+| ------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| Claude Haiku 5.5, `au.` profile                   | $0.11 per million input tokens, $0.55 per million output tokens, for prompts of up to 100,000 tokens |
+| Claude Sonnet 5.5, `au.` profile                  | $2.20 per million input tokens, $11 per million output tokens                                        |
+| Knowledge base                                    | $0.001 per retrieval; storage $5 per GB-month (well under $1 for the docs)                           |
+| Guardrail                                         | $0.10 to $0.15 per 1,000 text units, per policy; a text unit is up to 1,000 characters               |
+| Lambda, API Gateway, WAF, DynamoDB, records, logs | a few dollars a month together; WAF's web ACL and rules are most of it                               |
 
-| Use                                           | Tokens assumed       | Cost each    | Within $48 a month       |
-| --------------------------------------------- | -------------------- | ------------ | ------------------------ |
-| Search: ranked passages and links, no model   | none                 | $0.001       | unlimited in practice    |
-| Ask, with Sonnet 5                            | 5,000 in, 400 out    | about $0.019 | 2,500 a month, 84 a day  |
-| Ask, with Haiku 4.5                           | 5,000 in, 400 out    | about $0.011 | 4,250 a month, 140 a day |
-| Plan (later), Sonnet 5 with agentic retrieval | 12,000 in, 2,000 out | about $0.06  | 790 a month, 26 a day    |
+| Use                                             | Tokens assumed                         | Cost each    | Within $48 a month       |
+| ----------------------------------------------- | -------------------------------------- | ------------ | ------------------------ |
+| Search: ranked passages and links, no model     | none                                   | $0.001       | unlimited in practice    |
+| Ask, with Haiku 5.5                             | 5,000 in, 1,000 out, thinking included | about $0.005 | 9,600 a month, 320 a day |
+| Ask, with Sonnet 5.5                            | 5,000 in, 1,000 out, thinking included | about $0.026 | 1,850 a month, 61 a day  |
+| Plan (later), Sonnet 5.5 with agentic retrieval | 12,000 in, 2,000 out                   | about $0.06  | 790 a month, 26 a day    |
 
 ```mermaid
 flowchart TD
     question["A question reaches the chat Lambda"] --> limits{"This caller's spend today under $1,<br/>and the month's under 95% of the budget?"}
-    limits -- "no, for the first answer over each:<br/>once a day for a caller, once a month" --> warn["Log over-limit; an alarm posts it<br/>to the alerts Slack channel"]
-    limits -- yes --> hold["Hold $0.10, the most an answer can cost,<br/>against the caller's and the month's spend"]
+    limits -- "no, for the first answer over each:<br/>once a day for a caller, once a month" --> warn["Log over-limit; an alarm posts it to the<br/>alerts Slack channel, once the stage has one"]
+    limits -- yes --> hold["Hold $0.15, the most an answer can cost,<br/>against the caller's and the month's spend"]
     warn --> hold
     hold --> answer["Answer, within the per-request limits"]
     answer --> price["Price the tokens, retrieval and guardrail;<br/>the cost replaces the hold"]
@@ -224,10 +227,11 @@ flowchart TD
 Dollars, not questions, because answers vary in cost and Bedrock reports each one's tokens. Use is not spread evenly
 over days or readers, so the limits warn and never refuse. A caller's cap of $1, about 50 answers, tells the team on
 Slack when one reader uses far more than usual, once a day for each; the month's spend reaching 95% of its budget tells
-it once a month, while $2.50 is left. The per-request limits keep any answer under about 8 cents, so the $0.10 hold
-covers it, and holding first counts answers in flight. The only hard stop is the AWS Budgets backstop, which stops
+it once a month, while $2.50 is left. The per-request limits keep any answer under about 13 cents, even on Sonnet 5.5,
+so the $0.15 hold covers it, and holding first counts answers in flight. The only hard stop is the AWS Budgets backstop, which stops
 answers for everyone once the month's budget is spent, possibly hours late, since its data updates a few times a day.
-Search, at a tenth of a cent, keeps working then; Haiku 4.5 would stretch the budget by about 70%.
+Search, at a tenth of a cent, keeps working then. An answer from Haiku 5.5 costs about a fifth of one from Sonnet 5.5,
+and the guardrail's checks are most of it.
 [architecture.md](architecture.md#budget) has the mechanism.
 
 ## Questions and answers: 30 days, for evaluation
@@ -249,9 +253,9 @@ Only the platform team should read the records; today that rests on who has acce
 policy.
 
 The audit log keeps the same exchanges, failed ones too, with the reader's email, so portal administrators can review
-them through the API without account access. Who may is one setting, `AUDIT_GROUP`, so a group of OrcaSonar's own can
-replace `admin`. The email stays out of the logs and the records, and readers must be told about it before prod
-([open items](project.md#open-items)).
+them through the API without account access. Who may is one setting, `AUDIT_GROUP`, a list of Cognito groups: `admin`
+and `devs` in dev, `admin` in prod. The email stays out of the logs and the records, and readers must be told about it
+before prod ([open items](project.md#open-items)).
 
 Bedrock's model invocation logging is a setting for the whole account and Region, and would capture every Bedrock
 call with full prompts. OrcaSonar writes its own records instead: leave invocation logging off unless OrcaSonar is the
@@ -259,16 +263,17 @@ account's only Bedrock user.
 
 ## Deploying
 
-Each stack has its own pipeline, so the data and the API deploy apart.
+Each stack deploys on its own, so the data and the API deploy apart: a pipeline per stack, in the same account. Prod's
+stage comes with prod, and Slack alerts once the account has its channel:
 
 ```mermaid
 flowchart LR
     push["Push to main"] --> test["Tests: infrastructure,<br/>app and cdk-nag"]
     test --> synth["Synth"]
-    synth --> beta["Beta<br/>dev account"]
-    beta --> approve{"PromoteToProd<br/>approval"}
-    approve --> prod["Prod<br/>prod account"]
-    test & synth & beta & prod -. "failures" .-> slack["Slack alerts"]
+    synth --> dev["Dev<br/>umccr-intelligence-prod"]
+    dev --> approve{"PromoteToProd<br/>approval"}
+    approve --> prod["Prod<br/>umccr-intelligence-prod"]
+    test & synth & dev & prod -. "failures" .-> slack["Slack alerts"]
 ```
 
 | Stack                     | Holds                                                                                                       | Why it is separate                                   |
@@ -276,6 +281,7 @@ flowchart LR
 | `OrcaSonarStatefulStack`  | the Sonar KMS key, ingest and records buckets, Sonar table, knowledge base and its data source, guardrail   | data and the index survive API changes; kept in prod |
 | `OrcaSonarStatelessStack` | the API and its domain, WAF, the functions, the API docs, ingestion scheduling, alarms, the budget backstop | changes often and is safe to replace                 |
 
+Each stage's stacks carry its name, such as `Dev-OrcaSonarStatefulStack`, since both stages share the account.
 [deploy.md](deploy.md) has the steps.
 
 ## Sources
@@ -294,7 +300,9 @@ flowchart LR
   [data retention modes](https://docs.aws.amazon.com/bedrock/latest/userguide/data-retention.html);
   [VPC endpoints](https://docs.aws.amazon.com/bedrock/latest/userguide/vpc-interface-endpoints.html);
   [IRAP services in scope](https://aws.amazon.com/compliance/services-in-scope/IRAP/)
-- Models and prices: [Claude Sonnet 5 model card](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-sonnet-5.html);
+- Models and prices: [Claude Haiku 5.5 model card](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-haiku-5-5.html);
+  [Claude Sonnet 5.5 model card](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-sonnet-5-5.html);
+  [adaptive thinking and effort](https://docs.aws.amazon.com/bedrock/latest/userguide/claude-messages-adaptive-thinking.html);
   [regional pricing and Haiku 4.5](https://www.cloudzero.com/blog/amazon-bedrock-pricing/);
   [Guardrails pricing](https://cloudchipr.com/blog/amazon-bedrock-pricing)
 - Agents, later: [AgentCore Gateway: OpenAPI to MCP](https://aws.amazon.com/blogs/machine-learning/introducing-amazon-bedrock-agentcore-gateway-transforming-enterprise-ai-agent-tool-development/).

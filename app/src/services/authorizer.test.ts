@@ -21,7 +21,7 @@ describe('authorizer', () => {
       return {
         sub: 'reader-sub',
         aud: 'docs-app-client',
-        email: 'reader@umccr.org',
+        email: 'reader@example.org',
         groups: ['bioinfo', 'admin'],
       };
     },
@@ -34,7 +34,7 @@ describe('authorizer', () => {
     expect(result.context).toEqual({
       sub: 'reader-sub',
       clientId: 'docs-app-client',
-      email: 'reader@umccr.org',
+      email: 'reader@example.org',
       groups: 'bioinfo admin',
     });
     expect(result.policyDocument.Statement).toEqual([

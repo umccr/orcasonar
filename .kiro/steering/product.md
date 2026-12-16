@@ -4,10 +4,10 @@ inclusion: always
 
 # OrcaSonar: what it is
 
-OrcaSonar answers questions about UMCCR's documentation for the chat panel on docs.umccr.org, and for OrcaUI. A
-signed-in reader asks; the chat function retrieves passages from a Bedrock managed knowledge base and Claude writes a
-short answer with numbered citations that link to the pages. Search returns the passages without a model. Everything
-goes through one API, `https://sonar.<stage>.umccr.org/api/v1`.
+OrcaSonar answers questions about UMCCR's documentation for the chat panel on docs.ccgcm.dev, and for the portal's
+apps on portal.ccgcm.dev. A signed-in reader asks; the chat function retrieves passages from a Bedrock managed
+knowledge base and Claude writes a short answer with numbered citations that link to the pages. Search returns the
+passages without a model. Everything goes through one API, `https://orcasonar.ccgcm.dev/api/v1` in dev.
 
 The full picture is in `docs/`. Read the page that covers the area before changing it:
 
@@ -19,7 +19,7 @@ The full picture is in `docs/`. Read the page that covers the area before changi
 | `docs/architecture.md`    | each deployed component, the request flow, ingestion, budget, privacy    |
 | `docs/guardrail.md`       | what the guardrail checks, how, its limits, changing and testing it      |
 | `docs/api.md`             | requests, the event stream, errors and limits                            |
-| `docs/deploy.md`          | deploying, manual steps per account, troubleshooting                     |
+| `docs/deploy.md`          | deploying, manual steps in the account, troubleshooting                  |
 | `docs/runbook.md`         | alarms, the budget, changing the model, the index, the records           |
 | `app/schema/openapi.yaml` | the API contract                                                         |
 
@@ -33,27 +33,30 @@ The full picture is in `docs/`. Read the page that covers the area before changi
    authorizer. A stack test fails if an open route reaches a Lambda.
 3. **Answers come from the documentation, with sources.** No passages means no model call: the answer says the
    documentation does not cover the question.
-4. **The budget counts dollars, not questions.** $50 a month in prod, $10 in beta. The chat function holds $0.10
-   before an answer and settles it at the real cost. A $1 daily cap per caller, and 95% of the month's budget, warn the
-   team on Slack when spend goes over them, and never refuse an answer; per-request limits keep any answer under about
-   8 cents. AWS Budgets is the only hard stop. Search keeps working when it stops answers.
+4. **The budget counts dollars, not questions.** $50 a month in prod, $10 in dev. The chat function holds $0.10 before
+   an answer and settles it at the real cost. A $1 daily cap per caller, and 95% of the month's budget, warn the team
+   on Slack when spend goes over them, once the stage has its alerts channel, and never refuse an answer; per-request
+   limits keep any answer under about 8 cents. AWS Budgets is the only hard stop. Search keeps working when it stops
+   answers.
 5. **Questions are kept 30 days, and never logged.** Logs hold the caller's Cognito `sub` and the `outcome`, never the
-   question, the answer or the email. The audit log (with email) is readable only by the audit group.
+   question, the answer or the email. The audit log (with email) is readable only by the audit groups.
 6. **The data outlives the API.** The stateful stack holds the key, buckets, table, knowledge base and guardrail. The
    stateless stack holds everything else and can be replaced without touching data or the index.
-7. **People make the decisions that bind UMCCR.** Model licence agreements, Bedrock data-retention mode and alert
+7. **People make the decisions that bind UniMelb.** Model licence agreements, Bedrock data-retention mode and alert
    subscribers are decided by administrators, never by a deploy. The chat role has no AWS Marketplace permissions.
 
 ## Stages
 
-| Stage | Account | API                                   | Docs hosts                              | Budget |
-| ----- | ------- | ------------------------------------- | --------------------------------------- | ------ |
-| beta  | dev     | `https://sonar.dev.umccr.org/api/v1`  | `docs.dev.umccr.org`                    | $10    |
-| prod  | prod    | `https://sonar.prod.umccr.org/api/v1` | `docs.umccr.org`, `docs.prod.umccr.org` | $50    |
+| Stage | API                                                    | Hosts that call it                   | Budget |
+| ----- | ------------------------------------------------------ | ------------------------------------ | ------ |
+| dev   | `https://orcasonar.ccgcm.dev/api/v1`                   | `docs.ccgcm.dev`, `portal.ccgcm.dev` | $10    |
+| prod  | `https://orcasonar.ccgcm.org/api/v1`, not deployed yet | `docs.ccgcm.org`, `portal.ccgcm.org` | $50    |
 
-There is no stg stage (dropped 2026-10-21). Two pipelines in the toolchain account, `UMCCR-OrcaSonarStateful` and
-`UMCCR-OrcaSonarStateless`, deploy to beta, then to prod after the `PromoteToProd` approval. As of 2026-10-21, beta is
-deployed by hand from a branch and answers; nothing is deployed to prod. `docs/project.md` lists the open items.
+Both stages run in UniMelb's `umccr-intelligence-prod` account, as `Dev-OrcaSonarStatefulStack`,
+`Dev-OrcaSonarStatelessStack` and later `Prod-…`. The pipelines `OrcaSonarStateful` and `OrcaSonarStateless`, in the
+same account, deploy them: to dev, and, once prod is deployed, to prod after approval. Prod waits for the
+`ccgcm-auth-prod` pool and a DNS zone for `orcasonar.ccgcm.org`. The earlier deployment in UMCCR's accounts, at
+`sonar.prod.umccr.org`, stays until the new prod is live, then is retired. `docs/project.md` lists the open items.
 
 ## Vocabulary
 

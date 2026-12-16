@@ -4,34 +4,37 @@ What runs in each stage, component by component, and how a question, ingestion, 
 
 ## Components
 
-| Component              | Stack     | What it does                                                                                                                                                                                                                                               |
-| ---------------------- | --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| AWS WAF                | stateless | AWS managed rule groups (IP reputation, common rules, known bad inputs) and a rate limit of 300 requests per five minutes per address. Four common rules that inspect the body only count ([why](tech.md#deliberate-though-it-can-look-wrong)).            |
-| API Gateway REST API   | stateless | Regional, at `sonar.<stage zone>` on the stage's existing certificate, with the default `execute-api` endpoint disabled and a limit of 20 requests per second. Answers `/api/v1/health` and the API docs itself, from mock integrations.                   |
-| Lambda authorizer      | stateless | A TOKEN authorizer: verifies a Cognito ID token from the `data-portal-<stage>` pool, issued to an allowed client, with `aws-jwt-verify`. Passes on the caller's `sub`, client ID, email and groups; cached five minutes per token.                         |
-| Chat Lambda            | stateless | `POST /chat`, with response streaming: holds the budget, retrieves, calls Claude with the guardrail, streams the answer, settles the hold and records the exchange ([a question](#a-question)). Reads the guardrail's version from SSM every five minutes. |
-| Query Lambda           | stateless | `/search`, `/documents/{id}`, `/feedback`, and the reader's own history (`/chat/history…`), which it reads through the audit log's index by caller.                                                                                                        |
-| Audit Lambda           | stateless | `/audit/*`, for members of the audit group (`admin` in the data-portal pool) only. Reads only the table, and logs every read with who made it.                                                                                                             |
-| Ingestion Lambdas      | stateless | One marks the index stale when an object under `docs/` changes; the other runs every 15 minutes and starts a job when one is needed ([ingestion](#ingestion)).                                                                                             |
-| Alarms and alerts      | stateless | Alarms on failed answers and writes, spend over a limit, 5XX responses, crashes and timeouts, and ingestion. Only spend over a limit notifies anyone: on the account's alerts Slack channel, as it fires.                                                  |
-| Budget backstop        | stateless | An AWS Budgets monthly budget on Bedrock that notifies at 80% and, at 100%, attaches a policy denying Bedrock to the chat role.                                                                                                                            |
-| Sonar KMS key          | stateful  | Encrypts the buckets, the table, the guardrail and the knowledge base's index. Rotated yearly.                                                                                                                                                             |
-| Ingest bucket          | stateful  | The knowledge base's only input. Only the docs platform's `docs-publisher` role writes, and only under `docs/`. Versioned, with replaced versions kept 30 days.                                                                                            |
-| Managed knowledge base | stateful  | AWS-managed vector store, embeddings, hybrid search and reranker. One data source, `docs`, on the ingest bucket's `docs/` prefix.                                                                                                                          |
-| Guardrail              | stateful  | Denied topics, AWS keys and passwords, masking of emails and phone numbers in answers, and a grounding check ([guardrail.md](guardrail.md)).                                                                                                               |
-| Records bucket         | stateful  | One JSON record per exchange under `records/`, and feedback under `feedback/`, deleted after 30 days. `eval-set/` is kept.                                                                                                                                 |
-| DynamoDB table         | stateful  | Spend counters, conversation turns, the audit log (with an index by time and one by caller) and the ingestion state, with point-in-time recovery.                                                                                                          |
+| Component              | Stack     | What it does                                                                                                                                                                                                                                                                                                                                                               |
+| ---------------------- | --------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| AWS WAF                | stateless | AWS managed rule groups (IP reputation, common rules, known bad inputs) and a rate limit of 300 requests per five minutes per address. Four common rules that inspect the body only count ([why](tech.md#deliberate-though-it-can-look-wrong)).                                                                                                                            |
+| API Gateway REST API   | stateless | Regional, at the stage's hostname, such as `orcasonar.ccgcm.dev`, on a certificate in the same region, with the default `execute-api` endpoint disabled and a limit of 20 requests per second. Its alias record is written into the zone in `umccr-dns-prod` through the zone's delegation role. Answers `/api/v1/health` and the API docs itself, from mock integrations. |
+| Lambda authorizer      | stateless | A TOKEN authorizer: verifies a Cognito ID token from the `ccgcm-auth-<stage>` pool in `umccr-auth-prod`, issued to an allowed client, with `aws-jwt-verify` and the pool's public signing keys. Passes on the caller's `sub`, client ID, email and groups; cached five minutes per token.                                                                                  |
+| Chat Lambda            | stateless | `POST /chat`, with response streaming: holds the budget, retrieves, calls Claude with the guardrail, streams the answer, settles the hold and records the exchange ([a question](#a-question)). Reads the guardrail's version from SSM every five minutes.                                                                                                                 |
+| Query Lambda           | stateless | `/search`, `/documents/{id}`, `/feedback`, and the reader's own history (`/chat/history…`), which it reads through the audit log's index by caller.                                                                                                                                                                                                                        |
+| Audit Lambda           | stateless | `/audit/*`, for members of the audit groups only: `admin` and `devs` in dev, `admin` in prod, which the pool's pre-token Lambda adds to the token. Reads only the table, and logs every read with who made it.                                                                                                                                                             |
+| Ingestion Lambdas      | stateless | One marks the index stale when an object under `docs/` changes; the other runs every 15 minutes and starts a job when one is needed ([ingestion](#ingestion)).                                                                                                                                                                                                             |
+| Alarms and alerts      | stateless | Alarms on failed answers and writes, spend over a limit, 5XX responses, crashes and timeouts, and ingestion. Only spend over a limit notifies anyone: on the stage's alerts Slack channel, as it fires, once the stage names one. Until then no alarm notifies anyone.                                                                                                     |
+| Budget backstop        | stateless | An AWS Budgets monthly budget on Bedrock that notifies at 80% and, at 100%, attaches a policy denying Bedrock to the chat role.                                                                                                                                                                                                                                            |
+| Sonar KMS key          | stateful  | Encrypts the buckets, the table, the guardrail and the knowledge base's index. Rotated yearly.                                                                                                                                                                                                                                                                             |
+| Ingest bucket          | stateful  | The knowledge base's only input. `make ingest-dev` writes under `docs/`, as an administrator of the account; the bucket policy grants no one else. Versioned, with replaced versions kept 30 days.                                                                                                                                                                         |
+| Managed knowledge base | stateful  | AWS-managed vector store, embeddings, hybrid search and reranker. One data source, `docs`, on the ingest bucket's `docs/` prefix.                                                                                                                                                                                                                                          |
+| Guardrail              | stateful  | Denied topics, AWS keys and passwords, masking of emails and phone numbers in answers, and a grounding check ([guardrail.md](guardrail.md)).                                                                                                                                                                                                                               |
+| Records bucket         | stateful  | One JSON record per exchange under `records/`, and feedback under `feedback/`, deleted after 30 days. `eval-set/` is kept.                                                                                                                                                                                                                                                 |
+| DynamoDB table         | stateful  | Spend counters, conversation turns, the audit log (with an index by time and one by caller) and the ingestion state, with point-in-time recovery.                                                                                                                                                                                                                          |
 
 The stateful stack keeps everything that holds data, so API changes never touch it. The stateless stack finds the
-stateful resources through SSM parameters under `/orcasonar/`.
+stateful resources through SSM parameters under `/orcasonar/<stage>/`, and, under the same prefix, what comes from
+other accounts: its hostname, certificate, DNS zone and delegation role, and the Cognito pool and clients, which
+`umccr/infrastructure-unimelb` writes. The functions run outside a VPC: they call AWS APIs and the pool's signing keys,
+nothing else.
 
 ## A question
 
 1. The chat panel posts the question to `/api/v1/chat` with the reader's ID token; WAF and the authorizer let it
    through.
 2. The chat Lambda holds $0.10 against the reader's spend today and the month's. Over the reader's daily cap, or 95%
-   of the month's budget, it answers all the same; the first answer over each logs `over-limit`, which an alarm posts
-   to the alerts Slack channel.
+   of the month's budget, it answers all the same; the first answer over each logs `over-limit`, which an alarm counts
+   and posts to the stage's alerts Slack channel, once it has one.
 3. It sends `meta` (`exchangeId`, `conversationId`), loads the conversation's last six turns, and retrieves the top
    eight passages, filtered on `site` when the question is limited to sites. A follow-up such as "and in prod?" names
    little to search for, so it is searched for with the question before it.
@@ -47,27 +50,31 @@ stateful resources through SSM parameters under `/orcasonar/`.
 
 ## Ingestion
 
-The docs platform's publish steps upload each site's pages under `docs/<slug>/`, and delete removed pages. Every
-change marks the index stale, with the change's event ID as its revision. Every 15 minutes, if the index
-is stale and no job is running, one ingestion job starts, and the revision it covers is kept with it. The mark is
-cleared only when that job completes and no newer change has marked the index since; otherwise the next run starts
-another job. A job that fails or is stopped leaves the mark, so the next run tries again, and raises
-`IngestJobsFailedAlarm`. A job that completes clears the mark even if some pages failed or were read without their
-metadata, since the same pages would fail again; its `job-complete` log line counts both.
+`make ingest-dev` exports each site's pages with the docs toolkit's `export-kb`, points their links at the stage's
+docs site, and syncs them under `docs/<slug>/`, deleting removed pages. Every change marks the index stale, with the
+change's event ID as its revision. Every 15 minutes, if the index is stale and no job is running, one ingestion job
+starts, and the revision it covers is kept with it. The mark is cleared only when that job completes and no newer
+change has marked the index since; otherwise the next run starts another job. A job that fails or is stopped leaves
+the mark, so the next run tries again, and raises `IngestJobsFailedAlarm`. A job that completes clears the mark even
+if some pages failed or were read without their metadata, since the same pages would fail again; its `job-complete`
+log line counts both.
 
 Each page's metadata file sits beside it, as `<page>.md.metadata.json`, which is where the S3 connector looks when
 the data source names no metadata prefix. The docs toolkit's `export-kb` writes this one for
-`docs/platform/onboarding.md`:
+`docs/platform/onboarding.md`, in the typed format Bedrock reads, and `make ingest-dev` points its `url` at
+docs.ccgcm.dev:
 
 ```json
 {
   "metadataAttributes": {
-    "doc_id": "platform:onboarding",
-    "site": "platform",
-    "title": "Onboarding a site",
-    "url": "https://docs.umccr.org/platform/onboarding/",
-    "commit": "3f2c9e1",
-    "updated": "2026-10-09"
+    "doc_id": { "value": { "type": "STRING", "stringValue": "platform:onboarding" } },
+    "site": { "value": { "type": "STRING", "stringValue": "platform" } },
+    "title": { "value": { "type": "STRING", "stringValue": "Onboarding a site" } },
+    "url": {
+      "value": { "type": "STRING", "stringValue": "https://docs.ccgcm.dev/platform/onboarding/" }
+    },
+    "commit": { "value": { "type": "STRING", "stringValue": "3f2c9e1" } },
+    "updated": { "value": { "type": "STRING", "stringValue": "2026-10-09" } }
   }
 }
 ```
@@ -85,7 +92,8 @@ guardrail's checks.
 - **Per-request limits** ([api.md](api.md#limits)) keep any answer under about 8 cents.
 - **The limits warn**: an answer asked over the cap or the month's warning level goes ahead. The first over each, once
   a day for a caller and once a month for the month, is logged as `over-limit`, through a conditional mark on the
-  caller's or the month's counter, and an alarm on that line posts to the alerts Slack channel.
+  caller's or the month's counter, and an alarm on that line posts to the stage's alerts Slack channel, once it has
+  one.
 - **Holds**: before an answer, $0.10 is added to the caller's and the month's spend in one DynamoDB transaction, so
   answers in flight count towards the limits; the answer's cost then replaces it.
 - **Backstop**: the AWS Budgets action, the only hard stop: once the month's Bedrock spend passes the budget, answers
@@ -105,7 +113,7 @@ the reader's email ([audit API](api.md#the-audit-log)).
 
 | Data                            | Where it lives                         | Control                                                                                                                                                  |
 | ------------------------------- | -------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Source documents                | the ingest bucket, Sydney              | public access blocked; Sonar KMS key; only `docs-publisher` writes                                                                                       |
+| Source documents                | the ingest bucket, Sydney              | public access blocked; Sonar KMS key; only the account's administrators write, with `make ingest-dev`                                                    |
 | The index: chunks and vectors   | Bedrock's managed vector store, Sydney | encrypted with the Sonar KMS key, chosen when the knowledge base is created; AWS-managed storage, not a resource in this account                         |
 | Embedding and reranking         | service-managed models                 | AWS does not say where they run: confirm before indexing anything sensitive. Bringing Titan Text Embeddings V2 instead switches off the managed reranker |
 | Questions and answers in flight | Claude, through the `au.` profile      | Sydney and Melbourne only. Bedrock keeps no prompts or answers and does not train on them; model providers cannot reach the accounts where models run    |
@@ -119,8 +127,15 @@ the reader's email ([audit API](api.md#the-audit-log)).
 
 The details behind [project.md](project.md#open-items)'s list, where it needs them.
 
-- **Model access in prod.** Confirm the profile IDs there with `aws bedrock list-inference-profiles`; they were
-  confirmed in dev on 2026-10-12.
+- **Model access in `umccr-intelligence-prod`.** Claude Haiku 5.5's and Sonnet 5.5's agreements were accepted there on
+  2026-12-16, and both models are `AVAILABLE` in Sydney and Melbourne. Sonnet 5's and Haiku 4.5's, which the first
+  deploy named, never were.
+- **How Converse reports a decline.** Claude's `refusal` stop reason has no equivalent among Converse's, and AWS does
+  not say which one it becomes. The chat takes `content_filtered`, and `refusal` should it ever appear, as the model
+  declining: the reader gets `unavailable` of type `model-declined`, with Bedrock's `stopReason` in its `details`, and
+  the log a `stream-error` or `answer-error` line with the same. Check the first such answer's log, and what the model returned, against this.
+- **A budget per stage.** Each stage's backstop filters on Bedrock across the account, so once prod is deployed each
+  would count both stages' spend. Give each stage a filter of its own, or one budget for the account, before prod.
 - **The budget backstop** filters on the service `Amazon Bedrock`, but Anthropic's models are billed through AWS
   Marketplace under their own names. Check where the first answers' cost appears in Cost Explorer, and filter on that;
   AWS Budgets can filter on Bedrock's model and provider since October 2026.

@@ -1,5 +1,5 @@
 import { serve } from '@hono/node-server';
-import { createApp } from './app';
+import { auditGroupsOf, createApp } from './app';
 import { fakeDeps } from './testing/fakes';
 
 /**
@@ -22,7 +22,7 @@ const app = createApp({
     id: 'local-reader',
     clientId: 'local',
     email: 'local-reader@example.org',
-    groups: [deps.auditGroup ?? 'admin'],
+    groups: auditGroupsOf(deps.auditGroup ?? 'admin'),
   },
   log: (entry) => console.log(JSON.stringify(entry)),
 });

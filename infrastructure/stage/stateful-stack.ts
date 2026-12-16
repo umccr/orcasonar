@@ -21,7 +21,7 @@ import {
   Table,
   TableEncryption,
 } from 'aws-cdk-lib/aws-dynamodb';
-import { AccountRootPrincipal, PolicyStatement, Role, ServicePrincipal } from 'aws-cdk-lib/aws-iam';
+import { PolicyStatement, Role, ServicePrincipal } from 'aws-cdk-lib/aws-iam';
 import { Key } from 'aws-cdk-lib/aws-kms';
 import { BlockPublicAccess, Bucket, BucketEncryption } from 'aws-cdk-lib/aws-s3';
 import { StringParameter } from 'aws-cdk-lib/aws-ssm';
@@ -32,14 +32,14 @@ import {
   AUDIT_CALLER_INDEX,
   AUDIT_INDEX,
   DOCS_PREFIX,
-  DOCS_PUBLISHER_ROLE_NAME,
-  DOCS_PUBLISHER_ROLE_PATH,
+  keyAlias,
+  OrcaSonarParameters,
   RECORD_RETENTION_DAYS,
-  SSM_PARAMETERS,
+  ssmParameters,
 } from './constants';
 
 export interface OrcaSonarStatefulStackProps extends StackProps {
-  /** `beta` or `prod`, for names. */
+  /** `dev` or `prod`, for names: both stages share an account. */
   readonly stageSlug: string;
   /** RETAIN in prod, so data and the index survive a stack deletion there. */
   readonly removalPolicy: RemovalPolicy;
@@ -47,7 +47,7 @@ export interface OrcaSonarStatefulStackProps extends StackProps {
 }
 
 /**
- * Everything OrcaSonar keeps: the Sonar KMS key, the ingest bucket the docs platform writes into, the managed
+ * Everything OrcaSonar keeps: the Sonar KMS key, the ingest bucket the documents are uploaded into, the managed
  * knowledge base that indexes it, the guardrail, the records bucket and the DynamoDB table.
  *
  * Separate from the API (the stateless stack) so that API changes, which are frequent, never touch the data or the
@@ -59,16 +59,17 @@ export class OrcaSonarStatefulStack extends Stack {
     // Which commit is deployed, as a stack output.
     addGitCommitIdOutput(this);
 
-    const docsPublisherArn = `arn:${Aws.PARTITION}:iam::${this.account}:role${DOCS_PUBLISHER_ROLE_PATH}${DOCS_PUBLISHER_ROLE_NAME}`;
-
-    // One key for everything OrcaSonar stores, including the managed knowledge base's index.
+    // One key for everything OrcaSonar stores, including the managed knowledge base's index. Its default policy leaves
+    // its use to IAM in the account, as `make ingest-dev`'s uploads through S3 need.
     const key = new Key(this, 'SonarKey', {
-      alias: 'alias/orcasonar',
+      alias: keyAlias(props.stageSlug),
       description: 'OrcaSonar: ingest and records buckets, table, knowledge base index',
       enableKeyRotation: true,
       removalPolicy: props.removalPolicy,
     });
 
+    // Documents are uploaded under docs/<slug>/ by `make ingest-dev`, as an administrator of the account, through IAM:
+    // the bucket policy grants no one else. A pipeline that ingests later gets a grant of its own.
     const ingestBucket = new Bucket(this, 'IngestBucket', {
       blockPublicAccess: BlockPublicAccess.BLOCK_ALL,
       encryption: BucketEncryption.KMS,
@@ -84,45 +85,6 @@ export class OrcaSonarStatefulStack extends Stack {
       ],
       removalPolicy: props.removalPolicy,
     });
-
-    // The docs platform's publish role writes docs/<slug>/; each publish narrows itself to one site. Matched by
-    // condition rather than as the principal, so this policy is valid before the role exists. A statement for the
-    // account principal only defers to IAM: the role's own policy, in umccr/docs-platform's hosting stack, grants
-    // the access, matching this bucket by its generated name.
-    const publisherCondition = { ArnEquals: { 'aws:PrincipalArn': docsPublisherArn } };
-    ingestBucket.addToResourcePolicy(
-      new PolicyStatement({
-        sid: 'DocsPublisherList',
-        principals: [new AccountRootPrincipal()],
-        actions: ['s3:ListBucket'],
-        resources: [ingestBucket.bucketArn],
-        conditions: {
-          ...publisherCondition,
-          StringLike: { 's3:prefix': [`${DOCS_PREFIX}*`] },
-        },
-      })
-    );
-    ingestBucket.addToResourcePolicy(
-      new PolicyStatement({
-        sid: 'DocsPublisherWrite',
-        principals: [new AccountRootPrincipal()],
-        actions: ['s3:GetObject', 's3:PutObject', 's3:DeleteObject'],
-        resources: [ingestBucket.arnForObjects(`${DOCS_PREFIX}*`)],
-        conditions: publisherCondition,
-      })
-    );
-    key.addToResourcePolicy(
-      new PolicyStatement({
-        sid: 'DocsPublisherThroughS3',
-        principals: [new AccountRootPrincipal()],
-        actions: ['kms:GenerateDataKey', 'kms:Decrypt'],
-        resources: ['*'],
-        conditions: {
-          ...publisherCondition,
-          StringEquals: { 'kms:ViaService': `s3.${this.region}.amazonaws.com` },
-        },
-      })
-    );
 
     // Questions and answers, and feedback, kept 30 days for evaluation; curated examples under eval-set/ are kept.
     const recordsBucket = new Bucket(this, 'RecordsBucket', {
@@ -175,7 +137,8 @@ export class OrcaSonarStatefulStack extends Stack {
     const knowledgeBase = this.knowledgeBase(props, key, ingestBucket);
     const guardrail = this.guardrail(props, key);
 
-    const parameters: Record<keyof typeof SSM_PARAMETERS, string | undefined> = {
+    const names = ssmParameters(props.stageSlug);
+    const parameters: Record<keyof OrcaSonarParameters, string | undefined> = {
       ingestBucketName: ingestBucket.bucketName,
       keyArn: key.keyArn,
       tableName: table.tableName,
@@ -189,7 +152,7 @@ export class OrcaSonarStatefulStack extends Stack {
     for (const [name, value] of Object.entries(parameters)) {
       if (value === undefined) continue;
       new StringParameter(this, `${name.charAt(0).toUpperCase()}${name.slice(1)}Parameter`, {
-        parameterName: SSM_PARAMETERS[name as keyof typeof SSM_PARAMETERS],
+        parameterName: names[name as keyof OrcaSonarParameters],
         stringValue: value,
       });
     }
@@ -247,7 +210,7 @@ export class OrcaSonarStatefulStack extends Stack {
 
     const knowledgeBase = new CfnKnowledgeBase(this, 'KnowledgeBase', {
       name: `orcasonar-${props.stageSlug}`,
-      description: 'UMCCR documentation, exported by docs.umccr.org',
+      description: 'UMCCR documentation, exported from the docs sites',
       roleArn: role.roleArn,
       knowledgeBaseConfiguration: {
         type: 'MANAGED',
@@ -261,7 +224,7 @@ export class OrcaSonarStatefulStack extends Stack {
 
     const dataSource = new CfnDataSource(this, 'DocsDataSource', {
       name: 'docs',
-      description: 'docs.umccr.org pages, one prefix per site under docs/',
+      description: 'Documentation pages, one prefix per site under docs/',
       knowledgeBaseId: knowledgeBase.attrKnowledgeBaseId,
       // Pages removed from a site are removed from the index at the next ingestion.
       dataDeletionPolicy: 'DELETE',

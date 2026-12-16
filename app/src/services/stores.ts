@@ -74,6 +74,8 @@ export interface AuditEntry
   readonly email?: string;
   readonly outcome: AuditOutcome;
   readonly errorCode?: string;
+  /** For a failure whose error has a type, such as `model-declined`, that type. */
+  readonly errorType?: string;
 }
 
 /** An exchange as the index by caller holds it: enough to list a reader's conversations, and none of the answers. */

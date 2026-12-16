@@ -64,9 +64,11 @@ export const spendKeys = (callerId: string, now: Date): SpendKeys => ({
 
 /**
  * What an answer is held at until its cost is known: more than the most expensive answer the per-request limits allow,
- * about 8 cents (1,000 characters of question, six turns of history, eight passages and 1,000 output tokens).
+ * on Claude Sonnet 5.5, the dearest allowed model. With 1,000 output tokens that was about 8 cents (1,000 characters
+ * of question, six turns of history, eight passages); the 3,000-token limit adds about 2 cents of output, and up to
+ * about 3 cents for the longer answers it lets the history hold. On Claude Haiku 5.5 an answer costs well under a cent.
  */
-export const ANSWER_HOLD_USD = 0.1;
+export const ANSWER_HOLD_USD = 0.15;
 
 /** Spend held for one answer, until `Budget.settle` replaces it with what the answer cost. */
 export interface Hold {

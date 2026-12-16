@@ -1,6 +1,7 @@
-import { errorDetail } from '../lib/errors';
-import type { Answerer, GuardrailOutcome } from './answer';
-import { MAX_ANSWER_TOKENS } from './answer';
+import type { ErrorDetails } from '../lib/errors';
+import { ApiError, errorDetail } from '../lib/errors';
+import type { AnswerStop, Answerer, GuardrailOutcome } from './answer';
+import { ANSWER_EFFORT, MAX_ANSWER_TOKENS } from './answer';
 import type { Budget, Hold } from './budget';
 import type { Usage } from './pricing';
 import { priceExchange, RETRIEVAL_USD } from './pricing';
@@ -58,7 +59,19 @@ export type ChatEvent =
   | { event: 'delta'; data: { text: string } }
   | { event: 'citations'; data: ReturnType<typeof toCitation>[] }
   | { event: 'done'; data: { usage: Usage; costUsd: number } }
-  | { event: 'error'; data: { code: string; message: string } };
+  | {
+      event: 'error';
+      data: { code: string; message: string; type?: string; details?: ErrorDetails };
+    };
+
+/** Added to an answer that reached its length limit, so that the reader knows there was more. */
+export const CUT_SHORT = '\n\n(This answer was cut short at its length limit.)';
+
+/** Said when the model declined to answer, which trying again does not change. */
+export const DECLINED = 'The model declined to answer this question. Try asking it another way.';
+
+/** Said when the model stopped before writing any of the answer, as when its thinking used the whole length limit. */
+export const ANSWER_EMPTY = 'The answer stopped early. Try again shortly.';
 
 export interface ChatResult {
   readonly answer: string;
@@ -118,6 +131,7 @@ export const answerQuestion = async (
     let answer = '';
     let usage: Usage = { inputTokens: 0, outputTokens: 0 };
     let guardrail: GuardrailOutcome = 'none';
+    let stopped: { reason: AnswerStop; stopReason: string } | undefined;
     let modelCalled = false;
 
     if (passages.length === 0) {
@@ -129,6 +143,7 @@ export const answerQuestion = async (
         system: SYSTEM_PROMPT,
         messages: buildMessages(request.question, passages, history),
         maxTokens: MAX_ANSWER_TOKENS,
+        effort: ANSWER_EFFORT,
       })) {
         if (part.type === 'started') {
           spent = undefined;
@@ -137,6 +152,8 @@ export const answerQuestion = async (
           await emit({ event: 'delta', data: { text: part.text } });
         } else if (part.type === 'usage') {
           usage = part.usage;
+        } else if (part.type === 'stopped') {
+          stopped = { reason: part.reason, stopReason: part.stopReason };
         } else if (part.action === 'blocked') {
           guardrail = 'intervened';
         } else if (guardrail === 'none') {
@@ -154,6 +171,23 @@ export const answerQuestion = async (
       retrievals: 1,
     });
     await settle(costUsd);
+
+    // Settled first: a declined request and an answer cut short before any text still bill their tokens. The reader
+    // gets `unavailable`, with a type and details that say why, and the exchange goes in the audit log as failed.
+    if (modelCalled && (stopped?.reason === 'declined' || !answer.trim())) {
+      const details: ErrorDetails = {
+        model: deps.answerer.modelId,
+        ...(stopped ? { stopReason: stopped.stopReason } : {}),
+        ...(stopped?.reason === 'max-tokens' ? { maxTokens: MAX_ANSWER_TOKENS } : {}),
+      };
+      throw stopped?.reason === 'declined'
+        ? new ApiError(503, 'unavailable', DECLINED, 'model-declined', details)
+        : new ApiError(503, 'unavailable', ANSWER_EMPTY, 'answer-empty', details);
+    }
+    if (stopped?.reason === 'max-tokens') {
+      answer += CUT_SHORT;
+      await emit({ event: 'delta', data: { text: CUT_SHORT } });
+    }
 
     // A blocked answer is the guardrail's message, which cites nothing. A masked one is still the model's answer from
     // the passages, so it keeps its sources.
@@ -213,6 +247,7 @@ export const answerQuestion = async (
       exchangeId: request.exchangeId,
       passages: passages.length,
       guardrail,
+      ...(stopped ? { stopped: stopped.reason } : {}),
       costUsd,
     });
     return { answer, citations, usage, costUsd };
