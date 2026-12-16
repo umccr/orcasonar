@@ -21,7 +21,8 @@ paths:
       description: |
         With `Accept: text/event-stream` the answer streams as server-sent events, in this order: `meta`
         (`{exchangeId, conversationId}`), `delta` (`{text}`, repeated), `citations` (an array of citations), `done`
-        (`{usage, costUsd}`). An `error` event (`{code, message}`) ends the stream early. Otherwise the response is one
+        (`{usage, costUsd}`). An `error` event (`{code, message}`, with `type` and `details` for some errors) ends the
+        stream early. Otherwise the response is one
         JSON object. Pass `conversationId` from a previous answer to ask a follow-up. The answer is Markdown, and `[n]`
         in it cites the citation whose `ref` is n.
       requestBody:
@@ -477,6 +478,11 @@ components:
         caller: { $ref: '#/components/schemas/AuditCaller' }
         outcome: { $ref: '#/components/schemas/AuditOutcome' }
         errorCode: { type: string, description: 'Why a failed exchange failed, as an error code' }
+        errorType:
+          {
+            type: string,
+            description: "The error's type, for a failure that has one, such as `model-declined`",
+          }
         question: { type: string }
         answerPreview:
           { type: string, description: 'The start of the answer, up to 280 characters' }
@@ -494,6 +500,7 @@ components:
         caller: { $ref: '#/components/schemas/AuditCaller' }
         outcome: { $ref: '#/components/schemas/AuditOutcome' }
         errorCode: { type: string }
+        errorType: { type: string }
         question: { type: string }
         sites: { type: array, items: { type: string } }
         answer: { type: string, description: 'Markdown, as the reader saw it' }
@@ -613,3 +620,19 @@ components:
                 - unavailable
                 - internal
             message: { type: string }
+            type:
+              type: string
+              description: >-
+                What went wrong within the code, where a client may want to tell it apart. `model-declined`: the
+                model's safety checks declined the question, and asking it in other words may help. `answer-empty`:
+                the model stopped before writing any of the answer.
+              enum:
+                - model-declined
+                - answer-empty
+            details:
+              type: object
+              description: >-
+                Facts about the error, with `type`: the answering model (`model`), Bedrock's stop reason
+                (`stopReason`) and, for an answer that reached its length limit, the limit (`maxTokens`).
+              additionalProperties:
+                oneOf: [{ type: string }, { type: integer }]

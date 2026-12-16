@@ -55,11 +55,11 @@ name a stack in full.
 
 ## Before you start
 
-| For                                                                       | You need                                                                                                                              |
-| ------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
-| Checks, the Terraform unit, and the pipelines' toolchain stacks           | admin on `umccr-intelligence-prod` through AWS SSO                                                                                    |
-| Accepting the Claude model agreements and Anthropic's use-case form, once | an admin of the account who may subscribe in AWS Marketplace, with the go-ahead of whoever may accept licence terms for UniMelb on it |
-| The data-retention setting and its SCP                                    | an AWS organisation administrator, in UniMelb's cloud team                                                                            |
+| For                                                             | You need                                                                                                                              |
+| --------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| Checks, the Terraform unit, and the pipelines' toolchain stacks | admin on `umccr-intelligence-prod` through AWS SSO                                                                                    |
+| Accepting each Claude model's agreement, once                   | an admin of the account who may subscribe in AWS Marketplace, with the go-ahead of whoever may accept licence terms for UniMelb on it |
+| The data-retention setting and its SCP                          | an AWS organisation administrator, in UniMelb's cloud team                                                                            |
 
 The examples use the SSO profile `umccr-intelligence-prod-admin`; use yours if it is named differently.
 
@@ -80,8 +80,9 @@ keys.
 
 A read-only check of the account on 2026-12-16 found its Control Tower stacks and the GitHub connections' parameters,
 and nothing else: no CDK bootstrap, no `/orcasonar/` parameters, no certificate, no API Gateway CloudWatch role and no
-pipelines. Both connections were `AVAILABLE`. On 2026-12-14, both Australian Claude profiles were `ACTIVE`, but
-neither model's agreement was accepted, nor Anthropic's use-case form submitted. Data retention was `inherit`.
+pipelines. Both connections were `AVAILABLE`. On 2026-12-14, the Australian Claude profiles were `ACTIVE`, but no
+Claude model's agreement was accepted; Haiku 5.5's and Sonnet 5.5's were on 2026-12-16 ([model access](#model-access)).
+Data retention was `inherit`.
 
 ## Order
 
@@ -136,7 +137,7 @@ CDK grants a pipeline's source only `codestar-connections:UseConnection`, so the
 
 ### Model access
 
-Answers come from Claude Sonnet 5 through the Australian cross-Region inference profile, and Claude Haiku 4.5 is
+Answers come from Claude Haiku 5.5 through the Australian cross-Region inference profile, and Claude Sonnet 5.5 is
 allowed too. Both profiles must be active, their IDs must match `ANSWER_MODEL_ID` and `ALLOWED_MODEL_IDS` in
 `infrastructure/stage/config.ts`, and the models behind them must be authorised for the account:
 
@@ -144,22 +145,28 @@ allowed too. Both profiles must be active, their IDs must match `ANSWER_MODEL_ID
 aws bedrock list-inference-profiles --output table --query \
   "inferenceProfileSummaries[?starts_with(inferenceProfileId, 'au.anthropic')].[inferenceProfileId, status]"
 for region in ap-southeast-2 ap-southeast-4; do
-  for model in anthropic.claude-sonnet-5 anthropic.claude-haiku-4-5-20251001-v1:0; do
+  for model in anthropic.claude-haiku-5-5 anthropic.claude-sonnet-5-5; do
     aws bedrock get-foundation-model-availability --region "$region" --model-id "$model" --output text \
       --query "[modelId, agreementAvailability.status, authorizationStatus, entitlementAvailability]"
   done
 done   # each: AVAILABLE, AUTHORIZED, AVAILABLE
 ```
 
+Keep the model IDs as separate words in the loop, as here. zsh does not split a variable's value, so
+`for model in $MODELS`, with `MODELS="a b"`, passes both IDs as one, which Bedrock calls an invalid model identifier.
+Use an array, `MODELS=(a b)` with `"${MODELS[@]}"`, instead.
+
 If a profile ID differs, change `config.ts` before deploying.
 
 Claude models on Bedrock are third-party models, sold through AWS Marketplace. Before an account can call one, it
-needs Anthropic's use-case form, filled in once, and a Marketplace agreement for each model, which accepts the model's
+needs a Marketplace agreement for that model, which accepts the model's
 [licence terms](https://aws.amazon.com/legal/bedrock/third-party-models/) and starts pay-per-use billing through the
 management account's consolidated billing; nothing is charged until the model is called. An agreement covers one model
 in one account, in every Region where the model is offered. Both stages share `umccr-intelligence-prod`, so one
-agreement for each of Sonnet 5 and Haiku 4.5 serves dev and prod. The form covers every Anthropic model, and,
-submitted in the management account, every member account; Melbourne, an opt-in Region, may ask for it again.
+agreement for each of Haiku 5.5 and Sonnet 5.5 serves dev and prod. A model older than Claude Opus 4.7, such as Claude
+Haiku 4.5, also needs Anthropic's use-case form, once per account, or once in the organisation's management account
+for every member account ([model access](https://docs.aws.amazon.com/bedrock/latest/userguide/model-access.html),
+read on 2026-12-16). Haiku 5.5 and Sonnet 5.5 do not.
 
 Bedrock creates an agreement itself on the first call by someone who may subscribe in Marketplace
 (`aws-marketplace:Subscribe`, `Unsubscribe` and `ViewSubscriptions`). The chat role deliberately may not, because a
@@ -169,51 +176,43 @@ answer fails: `agreementAvailability` stays `NOT_AVAILABLE`, and the log says th
 the required AWS Marketplace actions". Search works meanwhile. Once an agreement exists, the chat role calls the model
 with its own permissions.
 
+An agreement for another model does not help. On 2026-12-16, dev's answers failed in exactly this way after Haiku 5.5's
+and Sonnet 5.5's agreements were accepted, because the deployed stack still answered with Claude Sonnet 5, whose
+agreement was not. Check the model the chat function uses, in its `ANSWER_MODEL_ID`:
+
+```sh
+FUNCTION=$(aws lambda list-functions --output text \
+  --query "Functions[?starts_with(FunctionName, 'Dev-OrcaSonarStatelessStack-ChatFunction')].FunctionName")
+aws lambda get-function-configuration --function-name "$FUNCTION" \
+  --query 'Environment.Variables.ANSWER_MODEL_ID' --output text
+```
+
 Accept once per model: before the first answer, and before `config.ts` moves to a model the account has not accepted
 ([runbook](runbook.md#move-to-another-claude-model)).
 
 #### Accepting: the manual steps
 
 **Who:** an administrator of `umccr-intelligence-prod` who may subscribe in AWS Marketplace (`AWSAdministratorAccess`
-includes it), once whoever may accept licence terms for UniMelb on this account has agreed. Accepting submits a form in
-UniMelb's name, accepts each model's licence terms and starts pay-per-use billing, so the question is authority, not
-access: get the go-ahead in writing first.
+includes it), once whoever may accept licence terms for UniMelb on this account has agreed. Accepting accepts each
+model's licence terms in UniMelb's name and starts pay-per-use billing, so the question is authority, not access: get
+the go-ahead in writing first.
 
-1. **Check what is missing**: run the check above, then check for the use-case form.
+1. **Check what is missing**: run the check above.
+
+2. **Read each model's licence terms.** This only prints links to them:
 
    ```sh
    export AWS_PROFILE=umccr-intelligence-prod-admin AWS_REGION=ap-southeast-2
-   aws bedrock get-use-case-for-model-access --query 'length(formData)'   # ResourceNotFoundException: not submitted
-   ```
-
-2. **Submit Anthropic's use-case form, once**, best in the organisation's management account, which every member
-   account inherits; otherwise in this account. In the console, the form appears when you first open an Anthropic
-   model in the Bedrock model catalog. With the CLI:
-
-   ```sh
-   cat > /tmp/use-case.json <<'EOF'
-   {"companyName": "<organisation name>", "companyWebsite": "<website>", "intendedUsers": "0",
-    "industryOption": "<industry>", "otherIndustryOption": "",
-    "useCases": "Internal documentation assistant: answers UMCCR staff questions from UMCCR's documentation, with sources."}
-   EOF
-   aws bedrock put-use-case-for-model-access --form-data fileb:///tmp/use-case.json
-   ```
-
-   `intendedUsers` `"0"` means internal users only. The console's form lists the industry options.
-
-3. **Read each model's licence terms.** This only prints links to them:
-
-   ```sh
-   for model in anthropic.claude-sonnet-5 anthropic.claude-haiku-4-5-20251001-v1:0; do
+   for model in anthropic.claude-haiku-5-5 anthropic.claude-sonnet-5-5; do
      aws bedrock list-foundation-model-agreement-offers --model-id "$model" \
        --query 'offers[0].termDetails.legalTerm.url' --output text
    done
    ```
 
-4. **Accept them**, model by model:
+3. **Accept them**, model by model:
 
    ```sh
-   for model in anthropic.claude-sonnet-5 anthropic.claude-haiku-4-5-20251001-v1:0; do
+   for model in anthropic.claude-haiku-5-5 anthropic.claude-sonnet-5-5; do
      offer=$(aws bedrock list-foundation-model-agreement-offers --model-id "$model" \
        --query 'offers[0].offerToken' --output text)
      aws bedrock create-foundation-model-agreement --model-id "$model" --offer-token "$offer"
@@ -223,25 +222,34 @@ access: get the go-ahead in writing first.
    Or, in the console, open the model in the Bedrock model catalog in ap-southeast-2 and send one short message from
    the playground: that first call creates the agreement.
 
-5. **Check again**: the check above should show `AVAILABLE` in both Regions. Right after the use-case form, an
-   agreement can stay `PENDING` for a while, and AWS emails when it is ready. If `agreementAvailability` stays
-   `NOT_AVAILABLE` in Melbourne, repeat step 2 with `--region ap-southeast-4`.
+   A model older than Claude Opus 4.7 needs Anthropic's use-case form first. In the console, the form appears when you
+   first open such a model in the model catalog. With the CLI, check for it with
+   `aws bedrock get-use-case-for-model-access` (`ResourceNotFoundException` means not submitted), and submit it with
+   `aws bedrock put-use-case-for-model-access --form-data fileb://use-case.json`, where `use-case.json` holds
+   `companyName`, `companyWebsite`, `intendedUsers` (`"0"` for internal users only), `industryOption`,
+   `otherIndustryOption` and `useCases`.
 
-6. **Ask a question** in the chat panel, or with curl ([step 6](#step-6-connect-docsccgcmdev)). Nothing needs
-   redeploying, and CloudTrail shows `ConverseStream` without an error:
+4. **Check again**: the check above should show `AVAILABLE` in both Regions. On 2026-12-16, Haiku 5.5 and Sonnet 5.5
+   showed it in Sydney and Melbourne within two minutes of accepting.
+
+5. **Ask a question** in the chat panel, or with curl ([step 6](#step-6-connect-docsccgcmdev)). Nothing needs
+   redeploying unless `config.ts` changed. The chat function's log shows how it went: `answered`, or `stream-error`
+   with the error:
 
    ```sh
-   aws cloudtrail lookup-events --lookup-attributes AttributeKey=EventName,AttributeValue=ConverseStream \
-     --max-results 5 --query 'Events[].CloudTrailEvent' --output text | grep -o '"errorCode":"[^"]*"' || echo "no errors"
+   GROUP=$(aws logs describe-log-groups --log-group-name-prefix Dev-OrcaSonarStatelessStack-ChatFunctionLogGroup \
+     --query 'logGroups[0].logGroupName' --output text)
+   aws logs tail "$GROUP" --since 15m --filter-pattern '{ $.outcome = "answered" || $.outcome = "stream-error" }'
    ```
 
-7. **Record it** here, with who accepted and when:
+6. **Record it** here, with who accepted and when:
 
-| Account                   | Use-case form | Claude Sonnet 5 | Claude Haiku 4.5 | Accepted by |
-| ------------------------- | ------------- | --------------- | ---------------- | ----------- |
-| `umccr-intelligence-prod` | to do         | to do           | to do            | to do       |
+| Account                   | Claude Haiku 5.5 | Claude Sonnet 5.5 | Accepted by                                             |
+| ------------------------- | ---------------- | ----------------- | ------------------------------------------------------- |
+| `umccr-intelligence-prod` | 2026-12-16       | 2026-12-16        | an account administrator, with `AWSAdministratorAccess` |
 
-The UMCCR accounts' agreements, accepted there on 2026-10-15, do not carry over.
+Claude Sonnet 5 and Haiku 4.5, which dev's first deploy named, were never accepted here, and the use-case form was never
+submitted. The UMCCR accounts' agreements, accepted there on 2026-10-15, do not carry over.
 
 To stop the account using a model later, deny it in IAM or with a service control policy. Deleting the agreement is
 not enough: the next call by someone who may subscribe creates it again.
@@ -715,27 +723,27 @@ Before calling a stage done:
 
 ## Troubleshooting
 
-| Symptom                                                                                                                 | Likely cause                                                                                                                | Fix                                                                                                              |
-| ----------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
-| The stateless `Dev` fails: parameter `/orcasonar/dev/...` not found                                                     | the stateful pipeline has not deployed dev yet, or the `orcasonar-dev` unit is not applied                                  | [step 3](#step-3-the-stateful-pipeline), or [the unit](#the-terraform-unit); then retry the stage                |
-| The stateless deploy fails on the API stage: no CloudWatch Logs role set for the account                                | API Gateway's account has no CloudWatch role                                                                                | apply the `orcasonar-dev` unit                                                                                   |
-| The custom domain fails: certificate                                                                                    | the certificate is not issued, not in ap-southeast-2, or does not cover the hostname                                        | [step 2](#step-2-pre-flight-checks)                                                                              |
-| The alias record fails (`ApiAlias`)                                                                                     | the delegation role does not trust this account, or may not write that record in the zone                                   | check `ApexCcgcmDevRoute53Role` in `umccr-dns-prod`; the failed deploy rolls back                                |
-| The knowledge base fails to create                                                                                      | permissions for the managed vector store and the Sonar key                                                                  | the stack event's reason                                                                                         |
-| A stage stack is in `ROLLBACK_COMPLETE`                                                                                 | its first deploy failed and rolled back; CloudFormation cannot update it                                                    | delete the stack, fix the cause, and run the pipeline again ([runbook](runbook.md#a-pipeline-run-failed))        |
-| A pipeline's `Source` fails                                                                                             | the connection is not `AVAILABLE`, or the AWS Connector app may not read `umccr/orcasonar`                                  | [the GitHub connection](#the-github-connection)                                                                  |
-| A push starts no run                                                                                                    | it changed only files the pipeline ignores, or went to a branch other than `PIPELINE_BRANCH`                                | [the pipelines](#the-pipelines); `aws codepipeline start-pipeline-execution --name <pipeline>` runs one anyway   |
-| A pipeline changes back after a toolchain deploy                                                                        | the toolchain stack was deployed from a checkout other than the pushed commit, and `UpdatePipeline` restored the pushed one | push the change, then let the pipeline update itself                                                             |
-| `make ingest-dev` stops: cannot read `/orcasonar/dev/ingest-bucket-name`                                                | the stateful stack is not deployed, or the profile is another account                                                       | [step 3](#step-3-the-stateful-pipeline); check `AWS_PROFILE`                                                     |
-| `make ingest-dev` stops: uploading would delete more than half of a site's documents                                    | a site was restructured, or exported from the wrong checkout                                                                | check the checkout; for a restructure, `ALLOW_MASS_DELETE=1`                                                     |
-| `/chat` answers `unavailable`, with `AccessDeniedException` in the logs                                                 | model access, or the budget action attached `BudgetDenyPolicy` to the chat role                                             | step 1; the [runbook](runbook.md#spend-went-over-a-limit)                                                        |
-| `/chat` answers `unavailable`; the log's `detail` says "explicit deny in a service control policy"                      | the organisation's region policy refuses ap-southeast-4, where the `au.` profile sends some answers                         | [the region policy](#the-organisations-region-policy): an organisation administrator adds the exception          |
-| `/chat` answers `unavailable`; the log's `detail` says "not authorized to perform the required AWS Marketplace actions" | the account has not accepted the model's agreement                                                                          | [model access](#model-access): an account administrator accepts it, once per model                               |
-| The browser blocks the chat with a CORS error                                                                           | the page's host is not in `DOCS_ORIGINS` or `PORTAL_ORIGINS` for the stage                                                  | `infrastructure/stage/config.ts`, in step with frontend-unimelb's `SONAR_API_URLS`                               |
-| Every call gets 401 with a fresh token                                                                                  | the token was issued to a client the authorizer does not allow, or by another pool                                          | sign in on the stage's docs or portal host; the authorizer's log says why ([runbook](runbook.md#an-alarm-fired)) |
-| 403 from every call                                                                                                     | WAF blocked the address: the rate limit or a managed rule                                                                   | the web ACL's sampled requests in the console                                                                    |
-| `/audit/…` answers 403 to someone who should read it                                                                    | their token carries none of the stage's `AUDIT_GROUP`                                                                       | the [runbook](runbook.md#read-the-audit-log)                                                                     |
-| Documents are uploaded but never searchable                                                                             | the ingestion scheduler is not running, or the job failed                                                                   | the [runbook](runbook.md#the-index-is-stale)                                                                     |
+| Symptom                                                                                                                 | Likely cause                                                                                                                | Fix                                                                                                                          |
+| ----------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| The stateless `Dev` fails: parameter `/orcasonar/dev/...` not found                                                     | the stateful pipeline has not deployed dev yet, or the `orcasonar-dev` unit is not applied                                  | [step 3](#step-3-the-stateful-pipeline), or [the unit](#the-terraform-unit); then retry the stage                            |
+| The stateless deploy fails on the API stage: no CloudWatch Logs role set for the account                                | API Gateway's account has no CloudWatch role                                                                                | apply the `orcasonar-dev` unit                                                                                               |
+| The custom domain fails: certificate                                                                                    | the certificate is not issued, not in ap-southeast-2, or does not cover the hostname                                        | [step 2](#step-2-pre-flight-checks)                                                                                          |
+| The alias record fails (`ApiAlias`)                                                                                     | the delegation role does not trust this account, or may not write that record in the zone                                   | check `ApexCcgcmDevRoute53Role` in `umccr-dns-prod`; the failed deploy rolls back                                            |
+| The knowledge base fails to create                                                                                      | permissions for the managed vector store and the Sonar key                                                                  | the stack event's reason                                                                                                     |
+| A stage stack is in `ROLLBACK_COMPLETE`                                                                                 | its first deploy failed and rolled back; CloudFormation cannot update it                                                    | delete the stack, fix the cause, and run the pipeline again ([runbook](runbook.md#a-pipeline-run-failed))                    |
+| A pipeline's `Source` fails                                                                                             | the connection is not `AVAILABLE`, or the AWS Connector app may not read `umccr/orcasonar`                                  | [the GitHub connection](#the-github-connection)                                                                              |
+| A push starts no run                                                                                                    | it changed only files the pipeline ignores, or went to a branch other than `PIPELINE_BRANCH`                                | [the pipelines](#the-pipelines); `aws codepipeline start-pipeline-execution --name <pipeline>` runs one anyway               |
+| A pipeline changes back after a toolchain deploy                                                                        | the toolchain stack was deployed from a checkout other than the pushed commit, and `UpdatePipeline` restored the pushed one | push the change, then let the pipeline update itself                                                                         |
+| `make ingest-dev` stops: cannot read `/orcasonar/dev/ingest-bucket-name`                                                | the stateful stack is not deployed, or the profile is another account                                                       | [step 3](#step-3-the-stateful-pipeline); check `AWS_PROFILE`                                                                 |
+| `make ingest-dev` stops: uploading would delete more than half of a site's documents                                    | a site was restructured, or exported from the wrong checkout                                                                | check the checkout; for a restructure, `ALLOW_MASS_DELETE=1`                                                                 |
+| `/chat` answers `unavailable`, with `AccessDeniedException` in the logs                                                 | model access, or the budget action attached `BudgetDenyPolicy` to the chat role                                             | step 1; the [runbook](runbook.md#spend-went-over-a-limit)                                                                    |
+| `/chat` answers `unavailable`; the log's `detail` says "explicit deny in a service control policy"                      | the organisation's region policy refuses ap-southeast-4, where the `au.` profile sends some answers                         | [the region policy](#the-organisations-region-policy): an organisation administrator adds the exception                      |
+| `/chat` answers `unavailable`; the log's `detail` says "not authorized to perform the required AWS Marketplace actions" | the account has not accepted the agreement of the model the chat function answers with, which may not be the one accepted   | [model access](#model-access): check the function's `ANSWER_MODEL_ID`, and an account administrator accepts that model, once |
+| The browser blocks the chat with a CORS error                                                                           | the page's host is not in `DOCS_ORIGINS` or `PORTAL_ORIGINS` for the stage                                                  | `infrastructure/stage/config.ts`, in step with frontend-unimelb's `SONAR_API_URLS`                                           |
+| Every call gets 401 with a fresh token                                                                                  | the token was issued to a client the authorizer does not allow, or by another pool                                          | sign in on the stage's docs or portal host; the authorizer's log says why ([runbook](runbook.md#an-alarm-fired))             |
+| 403 from every call                                                                                                     | WAF blocked the address: the rate limit or a managed rule                                                                   | the web ACL's sampled requests in the console                                                                                |
+| `/audit/…` answers 403 to someone who should read it                                                                    | their token carries none of the stage's `AUDIT_GROUP`                                                                       | the [runbook](runbook.md#read-the-audit-log)                                                                                 |
+| Documents are uploaded but never searchable                                                                             | the ingestion scheduler is not running, or the job failed                                                                   | the [runbook](runbook.md#the-index-is-stale)                                                                                 |
 
 ## Teardown
 

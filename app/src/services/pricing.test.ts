@@ -1,14 +1,22 @@
 import { priceExchange, RETRIEVAL_USD, textUnits } from './pricing';
 
 describe('pricing', () => {
-  test('prices a typical Sonnet 5 answer at about 1.9 cents', () => {
-    const usd = priceExchange({
-      modelId: 'au.anthropic.claude-sonnet-5',
-      usage: { inputTokens: 5000, outputTokens: 400 },
-      guardedCharacters: 22_000,
-      retrievals: 1,
-    });
-    expect(usd).toBeGreaterThan(0.017);
+  const typical = {
+    usage: { inputTokens: 5000, outputTokens: 400 },
+    guardedCharacters: 22_000,
+    retrievals: 1,
+  };
+
+  // On Haiku 5.5 the guardrail's checks cost more than the model.
+  test('prices a typical Haiku 5.5 answer at just under a cent', () => {
+    const usd = priceExchange({ modelId: 'au.anthropic.claude-haiku-5-5', ...typical });
+    expect(usd).toBeGreaterThan(0.009);
+    expect(usd).toBeLessThan(0.01);
+  });
+
+  test('prices the same answer on Sonnet 5.5 at about 2.4 cents', () => {
+    const usd = priceExchange({ modelId: 'au.anthropic.claude-sonnet-5-5', ...typical });
+    expect(usd).toBeGreaterThan(0.023);
     expect(usd).toBeLessThan(0.025);
   });
 
@@ -18,7 +26,7 @@ describe('pricing', () => {
 
   test('prices an unknown model as the most expensive one', () => {
     const known = priceExchange({
-      modelId: 'au.anthropic.claude-sonnet-5',
+      modelId: 'au.anthropic.claude-sonnet-5-5',
       usage: { inputTokens: 1000, outputTokens: 1000 },
       retrievals: 0,
     });

@@ -16,7 +16,13 @@ import type {
   GuardrailTraceAssessment,
 } from '@aws-sdk/client-bedrock-runtime';
 import { ConverseStreamCommand } from '@aws-sdk/client-bedrock-runtime';
-import type { AnswerEvent, AnswerRequest, Answerer, GuardrailAction } from '../services/answer';
+import type {
+  AnswerEvent,
+  AnswerRequest,
+  AnswerStop,
+  Answerer,
+  GuardrailAction,
+} from '../services/answer';
 import type { Ingestion, JobStatus } from '../services/ingestion';
 import type { Passage, RetrieveOptions, Retriever } from '../services/retrieval';
 
@@ -116,9 +122,12 @@ export class BedrockAnswerer implements Answerer {
         modelId: this.modelId,
         system: [{ text: request.system }],
         messages: request.messages as ConverseMessage[],
-        // No sampling parameters: Claude Sonnet 5 rejects `temperature` ("deprecated for this model"), and the
-        // grounding check and the prompt keep answers to the passages.
+        // No sampling parameters: Claude Haiku 5.5 and Sonnet 5.5 reject any but their defaults, and the grounding
+        // check and the prompt keep answers to the passages.
         inferenceConfig: { maxTokens: request.maxTokens },
+        // Thinking stays on, as these models run it by default, and `effort` sets how much. It counts towards
+        // `maxTokens` and is billed as output; it is never shown, as only text deltas are read.
+        outputConfig: { effort: request.effort },
         guardrailConfig: guardrail
           ? {
               guardrailIdentifier: guardrail.id,
@@ -135,13 +144,21 @@ export class BedrockAnswerer implements Answerer {
     yield { type: 'started' };
     let intervened = false;
     let action: GuardrailAction | undefined;
+    let stopped: { reason: AnswerStop; stopReason: string } | undefined;
     for await (const event of response.stream ?? []) {
       const text = event.contentBlockDelta?.delta?.text;
       if (text) {
         yield { type: 'delta', text };
       }
-      if (event.messageStop?.stopReason === 'guardrail_intervened') {
+      const stopReason: string | undefined = event.messageStop?.stopReason;
+      if (stopReason === 'guardrail_intervened') {
         intervened = true;
+      } else if (stopReason === 'max_tokens') {
+        stopped = { reason: 'max-tokens', stopReason };
+      } else if (stopReason === 'content_filtered' || stopReason === 'refusal') {
+        // Converse has no `refusal` stop reason, and AWS does not say which one Claude's refusal becomes: the
+        // content filter's is taken as one, and `refusal` too, should Bedrock ever pass it through.
+        stopped = { reason: 'declined', stopReason };
       }
       const trace = event.metadata?.trace?.guardrail;
       if (trace) {
@@ -159,6 +176,9 @@ export class BedrockAnswerer implements Answerer {
       // An intervention the trace does not explain is taken as a block, so an answer is never shown with sources the
       // guardrail may have refused.
       yield { type: 'guardrail', action: action ?? 'blocked' };
+    }
+    if (stopped) {
+      yield { type: 'stopped', ...stopped };
     }
   }
 }

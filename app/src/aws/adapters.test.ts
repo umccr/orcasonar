@@ -105,12 +105,17 @@ describe('BedrockAnswerer', () => {
     bedrock.on(ConverseStreamCommand).resolves({ stream: stream() } as never);
     const answerer = new BedrockAnswerer(
       new BedrockRuntimeClient({}),
-      'au.anthropic.claude-sonnet-5',
+      'au.anthropic.claude-haiku-5-5',
       async () => ({ id: 'g-1', version: '3' })
     );
 
     const events = [];
-    for await (const event of answerer.stream({ system: 'sys', messages: [], maxTokens: 1000 })) {
+    for await (const event of answerer.stream({
+      system: 'sys',
+      messages: [],
+      maxTokens: 1000,
+      effort: 'medium',
+    })) {
       events.push(event);
     }
     expect(events).toEqual([
@@ -120,9 +125,12 @@ describe('BedrockAnswerer', () => {
       { type: 'usage', usage: { inputTokens: 100, outputTokens: 5 } },
     ]);
     const input = bedrock.commandCalls(ConverseStreamCommand)[0]!.args[0].input;
-    expect(input.modelId).toBe('au.anthropic.claude-sonnet-5');
-    // Sonnet 5 refuses a request with `temperature`, so the config holds the token limit only.
+    expect(input.modelId).toBe('au.anthropic.claude-haiku-5-5');
+    // Haiku 5.5 and Sonnet 5.5 refuse a request with `temperature`, so the config holds the token limit only.
     expect(input.inferenceConfig).toEqual({ maxTokens: 1000 });
+    expect(input.outputConfig).toEqual({ effort: 'medium' });
+    // Thinking is left at the models' default, which is on.
+    expect(input.additionalModelRequestFields).toBeUndefined();
     expect(input.guardrailConfig).toEqual({
       guardrailIdentifier: 'g-1',
       guardrailVersion: '3',
@@ -148,7 +156,12 @@ describe('BedrockAnswerer', () => {
     bedrock.on(ConverseStreamCommand).resolves({ stream: stream() } as never);
     const answerer = new BedrockAnswerer(new BedrockRuntimeClient({}), 'm');
     const events: AnswerEvent[] = [];
-    for await (const event of answerer.stream({ system: 's', messages: [], maxTokens: 10 })) {
+    for await (const event of answerer.stream({
+      system: 's',
+      messages: [],
+      maxTokens: 10,
+      effort: 'low',
+    })) {
       events.push(event);
     }
     return events;
@@ -229,6 +242,41 @@ describe('BedrockAnswerer', () => {
     expect(events.at(-1)).toEqual({ type: 'guardrail', action: 'blocked' });
   });
 
+  /** A stream that ends for `stopReason`, after thinking that is never read and some text. */
+  const stoppedBy = (stopReason: string, text = 'Add one') =>
+    async function* stream() {
+      yield {
+        contentBlockDelta: { contentBlockIndex: 0, delta: { reasoningContent: { text: '' } } },
+      };
+      yield { contentBlockDelta: { contentBlockIndex: 1, delta: { text } } };
+      yield { messageStop: { stopReason } };
+      yield {
+        metadata: {
+          usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20 },
+          metrics: { latencyMs: 1 },
+        },
+      };
+    };
+
+  test('reports an answer cut short at the length limit, after the usage', async () => {
+    expect(await answered(stoppedBy('max_tokens'))).toEqual([
+      { type: 'started' },
+      { type: 'delta', text: 'Add one' },
+      { type: 'usage', usage: { inputTokens: 10, outputTokens: 10 } },
+      { type: 'stopped', reason: 'max-tokens', stopReason: 'max_tokens' },
+    ]);
+  });
+
+  test.each(['content_filtered', 'refusal'])('takes %s as the model declining', async (reason) => {
+    const events = await answered(stoppedBy(reason));
+    expect(events.at(-1)).toEqual({ type: 'stopped', reason: 'declined', stopReason: reason });
+  });
+
+  test('reports nothing more for an answer that ended normally', async () => {
+    const events = await answered(stoppedBy('end_turn'));
+    expect(events.map((event) => event.type)).toEqual(['started', 'delta', 'usage']);
+  });
+
   // A refused request bills nothing, so the chat must not hold it against the reader as a started answer.
   test('reports nothing as started when Bedrock refuses the request', async () => {
     bedrock
@@ -237,7 +285,12 @@ describe('BedrockAnswerer', () => {
     const answerer = new BedrockAnswerer(new BedrockRuntimeClient({}), 'm');
     const events: AnswerEvent[] = [];
     const streamed = (async () => {
-      for await (const event of answerer.stream({ system: 's', messages: [], maxTokens: 10 })) {
+      for await (const event of answerer.stream({
+        system: 's',
+        messages: [],
+        maxTokens: 10,
+        effort: 'low',
+      })) {
         events.push(event);
       }
     })();
@@ -458,7 +511,7 @@ describe('DynamoAuditStore', () => {
     conversationId: conversation,
     at: `2026-10-${String(day).padStart(2, '0')}T00:00:00.000Z`,
     callerId: 'reader-1',
-    email: 'reader@umccr.org',
+    email: 'reader@example.org',
     clientId: 'docs-app',
     outcome: 'answered',
     question: 'How do I add a site?',
@@ -494,7 +547,7 @@ describe('DynamoAuditStore', () => {
     dynamodb.on(QueryCommand).resolves({ Items: [item(12), item(11)] });
     const page = await store().list({
       ...window,
-      caller: 'reader@umccr.org',
+      caller: 'reader@example.org',
       outcome: 'answered',
       limit: 10,
     });
@@ -507,7 +560,7 @@ describe('DynamoAuditStore', () => {
         ':partition': 'exchange',
         ':from': window.from,
         ':to': window.to,
-        ':caller': 'reader@umccr.org',
+        ':caller': 'reader@example.org',
         ':outcome': 'answered',
       },
       ScanIndexForward: false,
@@ -705,7 +758,7 @@ describe('cognitoClaims', () => {
     iat: now(),
     auth_time: now(),
     exp: now() + 3600,
-    email: 'reader@umccr.org',
+    email: 'reader@example.org',
     'cognito:groups': ['admin'],
     ...claims,
   });
@@ -731,7 +784,7 @@ describe('cognitoClaims', () => {
     expect(await verifying(keys)(idToken())).toEqual({
       sub: 'reader-sub',
       aud: 'docs-app',
-      email: 'reader@umccr.org',
+      email: 'reader@example.org',
       groups: ['admin'],
     });
   });

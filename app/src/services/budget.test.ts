@@ -78,12 +78,12 @@ describe('Budget', () => {
     const store = new MemorySpendStore();
     const budget = new Budget(store, limits, () => now);
     await store.add(spendKeys('reader-1', now), 0.8);
-    // $1 a day, held $0.10 at a time: two answers in flight reach it from $0.80, and the third is over it.
+    // $1 a day, held $0.15 at a time: two answers in flight take it from $0.80 past it, and the third is over it.
     for (let answer = 1; answer <= 2; answer++) {
       expect((await budget.reserve('reader-1')).overruns).toEqual([]);
     }
     expect((await budget.reserve('reader-1')).overruns).toEqual([
-      expect.objectContaining({ limit: 'caller', spentUsd: 1 }),
+      expect.objectContaining({ limit: 'caller', spentUsd: 1.1 }),
     ]);
   });
 
@@ -91,11 +91,11 @@ describe('Budget', () => {
     const store = new MemorySpendStore();
     let clock = now;
     const budget = new Budget(store, limits, () => clock);
-    // $47.50 is 95% of $50. One answer in flight takes the month from $47.45 to it.
+    // $47.50 is 95% of $50. One answer in flight takes the month from $47.45 past it.
     await store.add(spendKeys('reader-0', now), 47.45);
     await budget.reserve('reader-1');
     expect((await budget.reserve('reader-2')).overruns).toEqual([
-      { limit: 'month', spentUsd: 47.55, limitUsd: 47.5 },
+      { limit: 'month', spentUsd: 47.6, limitUsd: 47.5 },
     ]);
     clock = new Date('2026-10-20T03:00:00Z');
     expect((await budget.reserve('reader-3')).overruns).toEqual([]);

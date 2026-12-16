@@ -127,8 +127,13 @@ the reader's email ([audit API](api.md#the-audit-log)).
 
 The details behind [project.md](project.md#open-items)'s list, where it needs them.
 
-- **Model access in `umccr-intelligence-prod`.** The `au.` profiles for Sonnet 5 and Haiku 4.5 were `ACTIVE` there on
-  2026-12-14, but Anthropic's use-case form was not submitted and neither model's agreement was accepted.
+- **Model access in `umccr-intelligence-prod`.** Claude Haiku 5.5's and Sonnet 5.5's agreements were accepted there on
+  2026-12-16, and both models are `AVAILABLE` in Sydney and Melbourne. Sonnet 5's and Haiku 4.5's, which the first
+  deploy named, never were.
+- **How Converse reports a decline.** Claude's `refusal` stop reason has no equivalent among Converse's, and AWS does
+  not say which one it becomes. The chat takes `content_filtered`, and `refusal` should it ever appear, as the model
+  declining: the reader gets `unavailable` of type `model-declined`, with Bedrock's `stopReason` in its `details`, and
+  the log a `stream-error` or `answer-error` line with the same. Check the first such answer's log, and what the model returned, against this.
 - **A budget per stage.** Each stage's backstop filters on Bedrock across the account, so once prod is deployed each
   would count both stages' spend. Give each stage a filter of its own, or one budget for the account, before prod.
 - **The budget backstop** filters on the service `Amazon Bedrock`, but Anthropic's models are billed through AWS

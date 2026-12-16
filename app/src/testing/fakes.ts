@@ -1,6 +1,12 @@
 import type { AppDeps } from '../app';
 import { ApiError, invalidRequest } from '../lib/errors';
-import type { AnswerEvent, AnswerRequest, Answerer, GuardrailAction } from '../services/answer';
+import type {
+  AnswerEvent,
+  AnswerRequest,
+  AnswerStop,
+  Answerer,
+  GuardrailAction,
+} from '../services/answer';
 import type { BudgetLimits, Limit, Spend, SpendKeys, SpendStore } from '../services/budget';
 import { Budget } from '../services/budget';
 import type { Turn } from '../services/prompt';
@@ -167,13 +173,15 @@ export class StaticRetriever implements Retriever {
  * trace reports it once the answer ends.
  */
 export class ScriptedAnswerer implements Answerer {
-  readonly modelId = 'au.anthropic.claude-sonnet-5';
+  readonly modelId = 'au.anthropic.claude-haiku-5-5';
   readonly requests: AnswerRequest[] = [];
 
   constructor(
     private readonly answer = 'Add one entry to the site registry [1], then push your docs [2].',
     private readonly usage = { inputTokens: 4920, outputTokens: 388 },
-    private readonly guardrail?: GuardrailAction
+    private readonly guardrail?: GuardrailAction,
+    /** How the model stopped, when it stopped before finishing. */
+    private readonly stopped?: AnswerStop
   ) {}
 
   async *stream(request: AnswerRequest): AsyncIterable<AnswerEvent> {
@@ -185,6 +193,13 @@ export class ScriptedAnswerer implements Answerer {
     yield { type: 'usage', usage: this.usage };
     if (this.guardrail) {
       yield { type: 'guardrail', action: this.guardrail };
+    }
+    if (this.stopped) {
+      yield {
+        type: 'stopped',
+        reason: this.stopped,
+        stopReason: this.stopped === 'declined' ? 'content_filtered' : 'max_tokens',
+      };
     }
   }
 }

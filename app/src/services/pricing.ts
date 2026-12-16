@@ -8,10 +8,14 @@ export interface Usage {
   readonly outputTokens: number;
 }
 
-/** US dollars per million tokens, through the Australian cross-Region inference profiles. */
+/**
+ * US dollars per million tokens, through the Australian cross-Region inference profiles (AWS Price List, Sydney,
+ * 2026-12-16). Claude Haiku 5.5's rates are for prompts of up to 100,000 tokens, which an answer's prompt never reaches;
+ * longer ones cost five times as much.
+ */
 export const MODEL_PRICES: Record<string, { readonly input: number; readonly output: number }> = {
-  'au.anthropic.claude-sonnet-5': { input: 2.2, output: 11 },
-  'au.anthropic.claude-haiku-4-5-20251001-v1:0': { input: 1.1, output: 5.5 },
+  'au.anthropic.claude-haiku-5-5': { input: 0.11, output: 0.55 },
+  'au.anthropic.claude-sonnet-5-5': { input: 2.2, output: 11 },
 };
 
 /** One knowledge base retrieval. */

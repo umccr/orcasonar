@@ -529,8 +529,12 @@ describe('stateless stack', () => {
 
   test('lets the chat function call only the Australian profiles and their models', () => {
     const policies = JSON.stringify(template.findResources('AWS::IAM::Policy'));
-    expect(policies).toContain('inference-profile/au.anthropic.claude-sonnet-5');
-    expect(policies).toContain('ap-southeast-4::foundation-model/anthropic.claude-sonnet-5');
+    for (const model of ['claude-haiku-5-5', 'claude-sonnet-5-5']) {
+      expect(policies).toContain(`inference-profile/au.anthropic.${model}`);
+      expect(policies).toContain(`ap-southeast-4::foundation-model/anthropic.${model}`);
+    }
+    // Only the 5.5 models: their predecessors' agreements were never accepted in the account.
+    expect(policies).not.toMatch(/claude-sonnet-5"|claude-haiku-4-5/);
     expect(policies).not.toMatch(/foundation-model\/\*"/);
   });
 

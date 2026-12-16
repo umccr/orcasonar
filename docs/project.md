@@ -97,9 +97,8 @@ prod is deployed, to prod after approval. Prod waits for the `ccgcm-auth-prod` p
 | 2026-11-12 | Readers' chat history, audit conversations, and the `localhost` client in beta (#6).                                                                                   |
 | 2026-11-19 | Prod deployed in UMCCR's prod account, at `sonar.prod.umccr.org`, for pilot users on docs.umccr.org.                                                                   |
 
-In `umccr-intelligence-prod`, checked read-only on 2026-12-16, nothing was deployed yet but the shared GitHub
-connections' parameters, not even the CDK bootstrap, and the Claude agreements were not accepted (2026-12-14). Next is
-dev, through the pipelines ([deploy.md](deploy.md)), then prod. The earlier deployment in UMCCR's accounts keeps serving docs.umccr.org from
+In `umccr-intelligence-prod`, dev was deployed through its pipelines on 2026-12-16 ([deploy.md](deploy.md)), and
+Claude Haiku 5.5's and Sonnet 5.5's agreements were accepted the same day. Prod is next. The earlier deployment in UMCCR's accounts keeps serving docs.umccr.org from
 `sonar.prod.umccr.org` until prod is live here, and is then retired; its beta and its pipelines go once the move
 merges.
 
@@ -107,21 +106,22 @@ merges.
 
 [architecture.md](architecture.md#open-items) has the details.
 
-| Open item                                                                                                                                                          | Where it is decided                                            |
-| ------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------- |
-| An administrator accepts the Claude model agreements in `umccr-intelligence-prod`, with the account owner's go-ahead. Until then every answer fails; search works. | [deploy.md](deploy.md#model-access)                            |
-| A team address or the Slack channel hears the AWS Budgets backstop's notices; nobody subscribes to the budget topic yet.                                           | `ALERT_EMAILS`, or AWS Chatbot ([deploy.md](deploy.md#alerts)) |
-| An organisation administrator sets Bedrock's data-retention mode to `none`, with an SCP; it is `inherit` (2026-12-14).                                             | [deploy.md](deploy.md#data-retention)                          |
-| Whether the budget backstop sees Claude's cost, which AWS Marketplace bills under the model's name.                                                                | the `Budget` in `stateless-stack.ts`                           |
-| `MIN_SCORE`, below which passages are left out, is tuned on real questions; unset, every passage counts.                                                           | the chat function's environment                                |
-| Whether the guardrail keeps masking email addresses and phone numbers in answers, the contacts the docs publish included.                                          | [guardrail.md](guardrail.md#open-items)                        |
-| The grounding check is confirmed to stop an answer the passages do not support.                                                                                    | [guardrail.md](guardrail.md#open-items)                        |
-| The chat panel's notice says administrators can review questions with the reader's email, before the audit log reaches prod readers.                               | `umccr/docs-toolkit`                                           |
-| Failed pipeline runs post to Slack, once the account has an AWS Chatbot channel for build alerts; until then, someone checks each run.                             | `infrastructure-unimelb`, then `PIPELINE_NOTIFICATIONS`        |
-| Each stage gets a budget of its own before prod: both stages' AWS Budgets backstops count the whole account's Bedrock spend.                                       | the `Budget` in `stateless-stack.ts`                           |
-| Caps and history follow the Cognito `sub`, which differs per identity provider: revisit when the clients offer Google as well as AAF.                              | the `ccgcm-auth-<stage>` pools in `infrastructure-unimelb`     |
-| AWS says where the managed knowledge base's embedding and reranking models run, before anything sensitive is indexed.                                              | [design.md](design.md#keeping-the-data-on-our-side)            |
-| A WAF allowlist of university and VPN ranges, or VPC endpoints for Bedrock, only if a security review asks.                                                        | [design.md](design.md#keeping-the-data-on-our-side)            |
+| Open item                                                                                                                                                                       | Where it is decided                                              |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------- |
+| Haiku 5.5 answers, at effort `medium`: compare it with Sonnet 5.5, and with effort `low`, on real questions, genomics and schema questions included, before readers rely on it. | `ANSWER_MODEL_ID` in `config.ts`, `ANSWER_EFFORT` in `answer.ts` |
+| How Bedrock's Converse API reports Claude declining a question, which AWS does not document; `content_filtered` is taken as one.                                                | `BedrockAnswerer` in `app/src/aws/bedrock.ts`                    |
+| A team address or the Slack channel hears the AWS Budgets backstop's notices; nobody subscribes to the budget topic yet.                                                        | `ALERT_EMAILS`, or AWS Chatbot ([deploy.md](deploy.md#alerts))   |
+| An organisation administrator sets Bedrock's data-retention mode to `none`, with an SCP; it is `inherit` (2026-12-14).                                                          | [deploy.md](deploy.md#data-retention)                            |
+| Whether the budget backstop sees Claude's cost, which AWS Marketplace bills under the model's name.                                                                             | the `Budget` in `stateless-stack.ts`                             |
+| `MIN_SCORE`, below which passages are left out, is tuned on real questions; unset, every passage counts.                                                                        | the chat function's environment                                  |
+| Whether the guardrail keeps masking email addresses and phone numbers in answers, the contacts the docs publish included.                                                       | [guardrail.md](guardrail.md#open-items)                          |
+| The grounding check is confirmed to stop an answer the passages do not support.                                                                                                 | [guardrail.md](guardrail.md#open-items)                          |
+| The chat panel's notice says administrators can review questions with the reader's email, before the audit log reaches prod readers.                                            | `umccr/docs-toolkit`                                             |
+| Failed pipeline runs post to Slack, once the account has an AWS Chatbot channel for build alerts; until then, someone checks each run.                                          | `infrastructure-unimelb`, then `PIPELINE_NOTIFICATIONS`          |
+| Each stage gets a budget of its own before prod: both stages' AWS Budgets backstops count the whole account's Bedrock spend.                                                    | the `Budget` in `stateless-stack.ts`                             |
+| Caps and history follow the Cognito `sub`, which differs per identity provider: revisit when the clients offer Google as well as AAF.                                           | the `ccgcm-auth-<stage>` pools in `infrastructure-unimelb`       |
+| AWS says where the managed knowledge base's embedding and reranking models run, before anything sensitive is indexed.                                                           | [design.md](design.md#keeping-the-data-on-our-side)              |
+| A WAF allowlist of university and VPN ranges, or VPC endpoints for Bedrock, only if a security review asks.                                                                     | [design.md](design.md#keeping-the-data-on-our-side)              |
 
 ## Vocabulary
 

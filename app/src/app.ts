@@ -3,7 +3,6 @@ import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import { streamSSE } from 'hono/streaming';
 import { z } from 'zod';
-import type { ErrorCode } from './lib/errors';
 import { ApiError, errorDetail, invalidRequest } from './lib/errors';
 import { newId } from './lib/ids';
 import type { Place } from './lib/pages';
@@ -298,7 +297,7 @@ export const createApp = (deps: AppDeps) => {
    * An exchange that got no answer goes in the audit log as `failed`, with the code the client saw. An entry that
    * cannot be saved is logged, and changes nothing for the client.
    */
-  const auditFailure = async (request: ChatRequest, code: ErrorCode): Promise<void> => {
+  const auditFailure = async (request: ChatRequest, failure: ApiError): Promise<void> => {
     try {
       await deps.audit.put({
         exchangeId: request.exchangeId,
@@ -310,7 +309,8 @@ export const createApp = (deps: AppDeps) => {
         question: request.question,
         sites: request.sites,
         outcome: 'failed',
-        errorCode: code,
+        errorCode: failure.code,
+        ...(failure.type ? { errorType: failure.type } : {}),
       });
     } catch (saving) {
       deps.log({
@@ -340,9 +340,14 @@ export const createApp = (deps: AppDeps) => {
       outcome,
       exchangeId: request.exchangeId,
       code: failure.code,
-      ...(error instanceof ApiError ? {} : errorDetail(error, [request.question])),
+      // An error of ours with a type says why in its type, message and details, none of which hold the question.
+      ...(error instanceof ApiError
+        ? error.type
+          ? { error: error.type, detail: error.message, details: error.details }
+          : {}
+        : errorDetail(error, [request.question])),
     });
-    await auditFailure(request, failure.code);
+    await auditFailure(request, failure);
     return failure;
   };
 
@@ -401,7 +406,7 @@ export const createApp = (deps: AppDeps) => {
           await stream
             .writeSSE({
               event: 'error',
-              data: JSON.stringify({ code: failure.code, message: failure.message }),
+              data: JSON.stringify(failure.body().error),
             })
             .catch(() => undefined);
         }

@@ -2,6 +2,7 @@ import { createApp } from './app';
 import { errorDetail } from './lib/errors';
 import type { AnswerEvent } from './services/answer';
 import { ANSWER_HOLD_USD, spendKeys } from './services/budget';
+import { ANSWER_EMPTY, CUT_SHORT, DECLINED } from './services/chat';
 import { RETRIEVAL_USD } from './services/pricing';
 import type { AuditEntry } from './services/stores';
 import type { FakeDeps } from './testing/fakes';
@@ -13,7 +14,7 @@ const ADMIN = {
     authorizer: {
       sub: 'admin-1',
       clientId: 'docs-app',
-      email: 'Admin@UMCCR.org',
+      email: 'Admin@Example.org',
       groups: 'bioinfo admin',
     },
   },
@@ -75,7 +76,7 @@ class RefusedAnswerer extends ScriptedAnswerer {
     const refusal = new Error(
       'User: arn:aws:sts::000000000000:assumed-role/ChatRole/ChatFunction is not authorized to perform: ' +
         'bedrock:InvokeModelWithResponseStream on resource: ' +
-        'arn:aws:bedrock:ap-southeast-4::foundation-model/anthropic.claude-sonnet-5 ' +
+        'arn:aws:bedrock:ap-southeast-4::foundation-model/anthropic.claude-haiku-5-5 ' +
         'with an explicit deny in a service control policy'
     );
     refusal.name = 'AccessDeniedException';
@@ -339,6 +340,12 @@ describe('POST /chat, streamed', () => {
     });
   });
 
+  test('asks for the answer within the length limit, at the set effort', async () => {
+    const { app, deps } = setup();
+    await app.request(post('/chat', { query: 'How do I add a site?' }), undefined, READER);
+    expect(deps.scriptedAnswerer.requests[0]).toMatchObject({ maxTokens: 3000, effort: 'medium' });
+  });
+
   test('limits retrieval to the sites asked for', async () => {
     const { app, deps } = setup();
     await app.request(
@@ -386,6 +393,85 @@ describe('POST /chat, accounting', () => {
     expect((await events(response)).map((item) => item.event)).toEqual(['meta', 'delta', 'error']);
     // A stream that fails can still bill tokens it never reports.
     expect(await callerSpend(deps)).toBe(ANSWER_HOLD_USD);
+  });
+
+  test('ends with a typed error when the model declines, and charges what its tokens cost', async () => {
+    const answerer = new ScriptedAnswerer('I can', undefined, undefined, 'declined');
+    const { app, deps } = setup({ answerer });
+    const response = await app.request(
+      post('/chat', { query: 'How do I add a site?' }, { Accept: 'text/event-stream' }),
+      undefined,
+      READER
+    );
+    const stream = await events(response);
+    expect(stream.map((item) => item.event)).toEqual(['meta', 'delta', 'error']);
+    const details = { model: 'au.anthropic.claude-haiku-5-5', stopReason: 'content_filtered' };
+    expect(stream.at(-1)!.data).toEqual({
+      code: 'unavailable',
+      message: DECLINED,
+      type: 'model-declined',
+      details,
+    });
+    const spent = await callerSpend(deps);
+    expect(spent).toBeGreaterThan(RETRIEVAL_USD);
+    expect(spent).toBeLessThan(ANSWER_HOLD_USD);
+    expect(deps.logs).toContainEqual(
+      expect.objectContaining({
+        outcome: 'stream-error',
+        code: 'unavailable',
+        error: 'model-declined',
+        detail: DECLINED,
+        details,
+      })
+    );
+    expect(JSON.stringify(deps.logs)).not.toContain('add a site');
+    expect(deps.recordStore.exchanges).toEqual([]);
+    expect(deps.auditStore.entries[0]).toMatchObject({
+      outcome: 'failed',
+      errorCode: 'unavailable',
+      errorType: 'model-declined',
+    });
+  });
+
+  test('keeps an answer cut short at the length limit, and says so', async () => {
+    const answerer = new ScriptedAnswerer(undefined, undefined, undefined, 'max-tokens');
+    const { app, deps } = setup({ answerer });
+    const response = await app.request(
+      post('/chat', { query: 'How do I add a site?' }),
+      undefined,
+      READER
+    );
+    const body = (await response.json()) as { answer: string; citations: unknown[] };
+    expect(body.answer.endsWith(CUT_SHORT)).toBe(true);
+    expect(body.citations).toHaveLength(2);
+    expect(deps.logs).toContainEqual(
+      expect.objectContaining({ outcome: 'answered', stopped: 'max-tokens' })
+    );
+  });
+
+  // Thinking counts towards the limit, so it can use all of it before any text.
+  test('answers a typed 503 when the length limit comes before any text', async () => {
+    const answerer = new ScriptedAnswerer('', undefined, undefined, 'max-tokens');
+    const { app, deps } = setup({ answerer });
+    const response = await app.request(
+      post('/chat', { query: 'How do I add a site?' }),
+      undefined,
+      READER
+    );
+    expect(response.status).toBe(503);
+    const details = {
+      model: 'au.anthropic.claude-haiku-5-5',
+      stopReason: 'max_tokens',
+      maxTokens: 3000,
+    };
+    expect(await response.json()).toEqual({
+      error: { code: 'unavailable', message: ANSWER_EMPTY, type: 'answer-empty', details },
+    });
+    expect(deps.logs).toContainEqual(
+      expect.objectContaining({ outcome: 'answer-error', error: 'answer-empty', details })
+    );
+    expect(deps.auditStore.entries[0]).toMatchObject({ errorType: 'answer-empty' });
+    expect(await callerSpend(deps)).toBeLessThan(ANSWER_HOLD_USD);
   });
 
   test('finishes the answer, settled, when the turn and the record cannot be saved', async () => {
@@ -483,7 +569,8 @@ describe('POST /chat, over a limit', () => {
 
   test('answers every question asked at once at the edge of the cap', async () => {
     const { app, deps } = setup();
-    await deps.spend.add(spendKeys('reader-1', deps.clock()), 0.95);
+    // Within half a cent of it: an answer here costs a fraction of a cent on Haiku 5.5.
+    await deps.spend.add(spendKeys('reader-1', deps.clock()), 0.995);
     const responses = await Promise.all(
       [1, 2, 3, 4].map(() =>
         app.request(post('/chat', { query: 'How do I add a site?' }), undefined, READER)
@@ -653,7 +740,12 @@ describe('other routes', () => {
 describe('audit log, written', () => {
   const ASKER = {
     requestContext: {
-      authorizer: { sub: 'reader-1', clientId: 'docs-app', email: 'Reader@UMCCR.org', groups: '' },
+      authorizer: {
+        sub: 'reader-1',
+        clientId: 'docs-app',
+        email: 'Reader@Example.org',
+        groups: '',
+      },
     },
   };
 
@@ -673,7 +765,7 @@ describe('audit log, written', () => {
       conversationId: record.conversationId,
       at: record.at,
       callerId: 'reader-1',
-      email: 'reader@umccr.org',
+      email: 'reader@example.org',
       clientId: 'docs-app',
       outcome: 'answered',
       question: 'How do I add a site?',
@@ -682,7 +774,7 @@ describe('audit log, written', () => {
       costUsd: record.costUsd,
     });
     expect(entry).not.toHaveProperty('stage');
-    expect(JSON.stringify(deps.logs)).not.toContain('umccr.org');
+    expect(JSON.stringify(deps.logs).toLowerCase()).not.toContain('reader@example.org');
     expect(JSON.stringify(deps.logs)).not.toContain('add a site');
   });
 
@@ -710,7 +802,7 @@ describe('audit log, written', () => {
         outcome: 'failed',
         errorCode: 'unavailable',
         question: 'How do I add a site?',
-        email: 'reader@umccr.org',
+        email: 'reader@example.org',
       }),
       expect.objectContaining({ outcome: 'failed', question: 'And publish it?' }),
     ]);
@@ -755,7 +847,7 @@ describe('audit log, read', () => {
     exchangeId: `x_${String((next += 1)).padStart(32, '0')}`,
     conversationId: conversation,
     callerId: 'reader-1',
-    email: 'reader@umccr.org',
+    email: 'reader@example.org',
     clientId: 'docs-app',
     outcome: 'answered',
     question: 'How do I add a site?',
@@ -763,7 +855,7 @@ describe('audit log, read', () => {
     sources: [
       { id: 'platform:onboarding', url: 'https://docs.umccr.org/platform/onboarding/', score: 0.9 },
     ],
-    modelId: 'au.anthropic.claude-sonnet-5',
+    modelId: 'au.anthropic.claude-haiku-5-5',
     usage: { inputTokens: 5000, outputTokens: 400 },
     costUsd: 0.02,
     guardrail: 'none',
@@ -780,7 +872,7 @@ describe('audit log, read', () => {
         at: '2026-10-11T01:00:00.000Z',
         conversationId: `c_${'b'.repeat(32)}`,
         callerId: 'reader-2',
-        email: 'other@umccr.org',
+        email: 'other@example.org',
         outcome: 'not-covered',
         answer: 'The documentation does not cover that.',
         sources: [],
@@ -879,7 +971,7 @@ describe('audit log, read', () => {
     expect(body.nextCursor).toBeUndefined();
     const answered = body.items[2]!;
     expect(answered).toMatchObject({
-      caller: { id: 'reader-1', email: 'reader@umccr.org', clientId: 'docs-app' },
+      caller: { id: 'reader-1', email: 'reader@example.org', clientId: 'docs-app' },
       outcome: 'answered',
       question: 'How do I add a site?',
       citations: 1,
@@ -908,11 +1000,11 @@ describe('audit log, read', () => {
         }
       ).items.map((item) => item.at);
     expect(await ats('caller=reader-2')).toEqual(['2026-10-11T01:00:00.000Z']);
-    expect(await ats('caller=Reader%40UMCCR.org')).toEqual([
+    expect(await ats('caller=Reader%40Example.org')).toEqual([
       '2026-10-11T02:00:00.000Z',
       '2026-10-10T01:00:00.000Z',
     ]);
-    expect(await ats('caller=reader%40umccr.org&outcome=answered')).toEqual([
+    expect(await ats('caller=reader%40example.org&outcome=answered')).toEqual([
       '2026-10-10T01:00:00.000Z',
     ]);
     expect(await ats('from=2026-09-01&to=2026-09-01')).toEqual(['2026-09-01T00:00:00.000Z']);
@@ -974,7 +1066,7 @@ describe('audit log, read', () => {
       '2026-10-11T02:00:00.000Z',
     ]);
     expect(body.exchanges[1]).toMatchObject({
-      caller: { id: 'reader-1', email: 'reader@umccr.org' },
+      caller: { id: 'reader-1', email: 'reader@example.org' },
       answer: 'Add one entry to the site registry [1]. '.repeat(10),
       sources: [{ id: 'platform:onboarding' }],
       usage: { inputTokens: 5000, outputTokens: 400 },
@@ -1003,7 +1095,7 @@ describe('audit log, read', () => {
       callers: [
         {
           id: 'reader-1',
-          email: 'reader@umccr.org',
+          email: 'reader@example.org',
           questions: 2,
           answered: 1,
           notCovered: 0,
@@ -1015,7 +1107,7 @@ describe('audit log, read', () => {
         },
         {
           id: 'reader-2',
-          email: 'other@umccr.org',
+          email: 'other@example.org',
           questions: 1,
           answered: 0,
           notCovered: 1,
@@ -1049,7 +1141,7 @@ describe('audit log, read', () => {
       items: [
         {
           conversationId: conversation,
-          caller: { id: 'reader-1', email: 'reader@umccr.org', clientId: 'docs-app' },
+          caller: { id: 'reader-1', email: 'reader@example.org', clientId: 'docs-app' },
           // The exchange of 2026-09-01 is outside the window, so it is neither first nor counted.
           startedAt: '2026-10-10T01:00:00.000Z',
           lastAt: '2026-10-11T02:00:00.000Z',
@@ -1066,7 +1158,7 @@ describe('audit log, read', () => {
         },
         {
           conversationId: `c_${'b'.repeat(32)}`,
-          caller: { id: 'reader-2', email: 'other@umccr.org', clientId: 'docs-app' },
+          caller: { id: 'reader-2', email: 'other@example.org', clientId: 'docs-app' },
           startedAt: '2026-10-11T01:00:00.000Z',
           lastAt: '2026-10-11T01:00:00.000Z',
           firstQuestion: 'How do I add a site?',
@@ -1101,7 +1193,7 @@ describe('audit log, read', () => {
     const ids = async (query: string) =>
       (await page(query)).items.map((item) => item.conversationId);
     expect(await ids('caller=reader-2')).toEqual([`c_${'b'.repeat(32)}`]);
-    expect(await ids('caller=Reader%40UMCCR.org')).toEqual([conversation]);
+    expect(await ids('caller=Reader%40Example.org')).toEqual([conversation]);
     expect(await ids('outcome=not-covered')).toEqual([`c_${'b'.repeat(32)}`]);
     // A conversation with a failed exchange is listed whole, its answered one included.
     const failed = await page('outcome=failed');
@@ -1120,7 +1212,7 @@ describe('audit log, read', () => {
     const later = createApp({ ...deps, clock: () => new Date('2026-10-12T04:00:00Z') });
     const other = {
       requestContext: {
-        authorizer: { sub: 'reader-2', clientId: 'docs-app', email: 'other@umccr.org' },
+        authorizer: { sub: 'reader-2', clientId: 'docs-app', email: 'other@example.org' },
       },
     };
     const refused = await later.request(
@@ -1136,7 +1228,7 @@ describe('audit log, read', () => {
       ).json()) as { total: number; items: Array<Record<string, unknown>>; nextCursor?: string };
     const refusedRow = {
       conversationId,
-      caller: { id: 'reader-2', email: 'other@umccr.org', clientId: 'docs-app' },
+      caller: { id: 'reader-2', email: 'other@example.org', clientId: 'docs-app' },
       firstQuestion: 'Mine now?',
       questions: 1,
       answered: 0,
@@ -1290,13 +1382,13 @@ describe('chat history', () => {
   ): AuditEntry => ({
     exchangeId: `x_${String((next += 1)).padStart(32, '0')}`,
     callerId: 'reader-1',
-    email: 'reader@umccr.org',
+    email: 'reader@example.org',
     clientId: 'docs-app',
     outcome: 'answered',
     question: 'How do I add a site?',
     answer: 'Add one entry to the site registry [1].',
     sources: [ONBOARDING],
-    modelId: 'au.anthropic.claude-sonnet-5',
+    modelId: 'au.anthropic.claude-haiku-5-5',
     usage: { inputTokens: 5000, outputTokens: 400 },
     costUsd: 0.02,
     guardrail: 'none',
@@ -1356,7 +1448,7 @@ describe('chat history', () => {
         conversationId: theirs,
         at: '2026-10-11T05:00:00.000Z',
         callerId: 'reader-2',
-        email: 'other@umccr.org',
+        email: 'other@example.org',
       })
     );
     return { app, deps };

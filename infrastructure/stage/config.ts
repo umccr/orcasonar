@@ -79,11 +79,12 @@ export const ALLOWED_CLIENTS: Record<OrcaSonarStage, string[]> = {
 };
 
 /**
- * Claude through the Australian cross-Region inference profiles, which run in Sydney and Melbourne only. Confirm the
- * exact profile IDs in each account with `aws bedrock list-inference-profiles` before the first deploy.
+ * Claude through the Australian cross-Region inference profiles, which run in Sydney and Melbourne only: Claude Haiku
+ * 5.5 answers, and Claude Sonnet 5.5 is allowed as the step up. Confirm the exact profile IDs in each account with
+ * `aws bedrock list-inference-profiles`, and that each model's agreement is accepted, before the first deploy.
  */
-export const ANSWER_MODEL_ID = 'au.anthropic.claude-sonnet-5';
-export const ALLOWED_MODEL_IDS = [ANSWER_MODEL_ID, 'au.anthropic.claude-haiku-4-5-20251001-v1:0'];
+export const ANSWER_MODEL_ID = 'au.anthropic.claude-haiku-5-5';
+export const ALLOWED_MODEL_IDS = [ANSWER_MODEL_ID, 'au.anthropic.claude-sonnet-5-5'];
 export const MODEL_REGIONS = ['ap-southeast-2', 'ap-southeast-4'];
 
 /**
