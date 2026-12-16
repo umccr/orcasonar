@@ -21,10 +21,11 @@ export const STAGE_SLUG: Record<OrcaSonarStage, DeploymentStage> = { DEV: 'dev',
 export const DEPLOYED_STAGES: readonly OrcaSonarStage[] = ['DEV'];
 
 /**
- * The branch the pipelines build. The feature branch until it merges: the merging commit sets `main`, so each pipeline
- * moves itself to `main` as it deploys that commit (docs/deploy.md, "Merging the migration").
+ * The branch the pipelines build: only a push to `main` deploys. The pipelines built the migration's branch until this
+ * commit; it reaches them while they are held at `Build`, and they move themselves to `main` once the migration merges
+ * and they are released (docs/deploy.md, "Merging the migration").
  */
-export const PIPELINE_BRANCH: string = 'feat/migrate-umccr-intelligence';
+export const PIPELINE_BRANCH: string = 'main';
 
 /**
  * Whether a failed pipeline run posts to Slack. Off until the account has an AWS Chatbot channel for build alerts, named

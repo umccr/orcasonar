@@ -39,9 +39,9 @@ stateful stack deploys first**: the stateful pipeline's first run deploys dev be
 name a stack in full.
 
 - **Source**: `umccr/orcasonar` at `PIPELINE_BRANCH` in `infrastructure/stage/config.ts`, read through the connection
-  that `/github-connections/umccr/arn` names. Until the migration merges, that is `feat/migrate-umccr-intelligence`,
-  and every push to it deploys to dev; the commit that merges sets `main`
-  ([merging the migration](#merging-the-migration)).
+  that `/github-connections/umccr/arn` names: `main`, so only a push to `main` deploys. The pipelines were first
+  deployed from the migration's branch and built it, deploying each push to dev, until they were held at `Build`; they
+  move to `main` when they are released after the merge ([merging the migration](#merging-the-migration)).
 - **Stages**: `Source`; `Build`, the tests then `cdk synth`; `UpdatePipeline`, where the pipeline updates itself to
   the pushed code, and restarts if that changed it; `Assets`, the stateless pipeline's function code; then `Dev`.
   `Prod` comes once `DEPLOYED_STAGES` names `PROD`, opened by the `PromoteToProd` approval, which waits 60 minutes.
@@ -590,7 +590,7 @@ deletion protection.
 Once only. Until `feat/migrate-umccr-intelligence` merges, the new pipelines build that branch, and the old pipelines,
 `UMCCR-OrcaSonarStateful` and `UMCCR-OrcaSonarStateless` in UMCCR's toolchain account, build `main`. Merged as it is,
 the branch would have the old pipelines deploy it to UMCCR's accounts, and leave the new ones building a branch that
-no longer moves. So the commit that merges sets `PIPELINE_BRANCH` to `main`: built from the branch, it makes each new
+no longer moves. So a commit on the branch sets `PIPELINE_BRANCH` to `main`: built from the branch, it makes each new
 pipeline update itself to build `main`, then restart from `main`. Before the merge, `main` still holds the old code,
 whose toolchain stacks aim at UMCCR's toolchain account, so the new pipelines wait at `Build` until the merge.
 
@@ -612,8 +612,10 @@ whose toolchain stacks aim at UMCCR's toolchain account, so the new pipelines wa
    done
    ```
 
-3. **Set `PIPELINE_BRANCH` to `'main'`** in `infrastructure/stage/config.ts`, as the pull request's last commit, and
-   push. The runs it starts wait before `Build`.
+3. **Push the commit that sets `PIPELINE_BRANCH` to `'main'`** in `infrastructure/stage/config.ts`, only once both
+   are held. The runs it starts wait before `Build`, so from then on no push to the branch deploys: until the merge, a
+   change reaches dev only by hand ([in an emergency](#by-hand-in-an-emergency)). Pushed before the hold, its run would
+   move the pipeline to `main` while `main` still holds the old code.
 
 4. **Merge** the pull request.
 

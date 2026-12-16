@@ -69,7 +69,8 @@ the AWS SDK they run is the one the tests ran. Dependency build scripts are off 
   `no-commit-to-branch`), `make test`, `make cdk-synth`; `cd app && pnpm check && pnpm test`; a detect-secrets scan.
   Actions are pinned by commit SHA.
 - The CodePipelines, `OrcaSonarStateful` and `OrcaSonarStateless`, run in `umccr-intelligence-prod` and deploy
-  `PIPELINE_BRANCH`: the migration branch until it merges, then `main`. Push filters choose the pipeline: `app/`
+  `PIPELINE_BRANCH`, `main`: they built the migration branch until it was held at `Build`, and move to `main`
+  when released after the merge. Push filters choose the pipeline: `app/`
   starts only the stateless one; one stack's file starts only that stack's pipeline; `docs/` or Markdown starts
   neither; anything else (such as `config.ts` or the lockfile) starts both, at once, so the stateless one can deploy
   first. Failed runs post nothing until `PIPELINE_NOTIFICATIONS` is on. `pnpm cdk-stage deploy` is for emergencies.
