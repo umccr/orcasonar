@@ -31,7 +31,8 @@ orcasonar/
 │   └── src/
 │       ├── app.ts                # the Hono app: routes, request validation, errors, CORS and the stream
 │       ├── server.ts             # make dev: the app on 127.0.0.1:8787, with in-memory stores
-│       ├── handlers/             # Lambda entry points: chat, query, audit, authorizer, ingest-mark, ingest-run
+│       ├── handlers/             # Lambda entry points: chat, query, audit, authorizer, ingest-mark, ingest-run,
+│       │                         # ingest-dispatch
 │       ├── services/             # the logic, behind interfaces, with no AWS imports
 │       ├── aws/                  # the interfaces' AWS implementations; deps.ts wires them from the environment
 │       ├── config/env.ts         # the functions' environment, parsed with zod
@@ -43,6 +44,7 @@ orcasonar/
 │   ├── shared/                   # platform.ts (the account, the platform's SSM names) and git-commit.ts
 │   ├── stage/                    # config.ts (settings per stage), constants.ts (names both stacks share),
 │   │                             # stateful-stack.ts, stateless-stack.ts, api-docs.ts (OpenAPI JSON, Swagger UI),
+│   │                             # docs-ingest.ts (the docs ingest pipeline, its builds' scripts),
 │   │                             # stage-stacks.ts (a stage's two stacks without a pipeline: pnpm cdk-stage)
 │   └── toolchain/                # the pipelines: deployment-pipeline.ts and a stack each
 ├── scripts/ingest-docs.sh        # make ingest-dev: export the docs sites and upload them to the ingest bucket
@@ -65,18 +67,19 @@ the root's leave `app/` out, so only `make check-all` and `make test-all` cover 
   runs it with `streamHandle`, the query and audit functions with `handle`, and API Gateway picks the function per
   route. Tests run it on `fakeDeps()`, and `make dev` through `server.ts`.
 - **Only the chat function has a model**: only its environment names `ANSWER_MODEL_ID`, and `answerer` is a factory.
-- The authorizer and the two ingestion functions are plain Lambda handlers, without Hono.
+- The authorizer and the three ingestion functions are plain Lambda handlers, without Hono.
 
-| Function             | Entry point               | Invoked by                                                       | Memory and timeout  |
-| -------------------- | ------------------------- | ---------------------------------------------------------------- | ------------------- |
-| `ChatFunction`       | `handlers/chat.ts`        | `POST /api/v1/chat`, with response streaming                     | 1,024 MB, 5 minutes |
-| `QueryFunction`      | `handlers/query.ts`       | `/search`, `/documents/{id}`, `/feedback`, `/chat/history…`      | 512 MB, 29 seconds  |
-| `AuditFunction`      | `handlers/audit.ts`       | `/audit/…`, for the audit group only                             | 512 MB, 29 seconds  |
-| `AuthorizerFunction` | `handlers/authorizer.ts`  | API Gateway, as a TOKEN authorizer cached five minutes per token | 256 MB, 10 seconds  |
-| `IngestMarkFunction` | `handlers/ingest-mark.ts` | EventBridge: an object created or deleted under `docs/`          | 256 MB, 10 seconds  |
-| `IngestRunFunction`  | `handlers/ingest-run.ts`  | EventBridge: every 15 minutes                                    | 256 MB, 30 seconds  |
+| Function                 | Entry point                   | Invoked by                                                        | Memory and timeout  |
+| ------------------------ | ----------------------------- | ----------------------------------------------------------------- | ------------------- |
+| `ChatFunction`           | `handlers/chat.ts`            | `POST /api/v1/chat`, with response streaming                      | 1,024 MB, 5 minutes |
+| `QueryFunction`          | `handlers/query.ts`           | `/search`, `/documents/{id}`, `/feedback`, `/chat/history…`       | 512 MB, 29 seconds  |
+| `AuditFunction`          | `handlers/audit.ts`           | `/audit/…`, for the audit group only                              | 512 MB, 29 seconds  |
+| `AuthorizerFunction`     | `handlers/authorizer.ts`      | API Gateway, as a TOKEN authorizer cached five minutes per token  | 256 MB, 10 seconds  |
+| `IngestMarkFunction`     | `handlers/ingest-mark.ts`     | EventBridge: an object created or deleted under `docs/`           | 256 MB, 10 seconds  |
+| `IngestRunFunction`      | `handlers/ingest-run.ts`      | EventBridge: every 15 minutes                                     | 256 MB, 30 seconds  |
+| `IngestDispatchFunction` | `handlers/ingest-dispatch.ts` | EventBridge: a docs release announced on `orcasonar-docs-<stage>` | 256 MB, 15 seconds  |
 
-All six run outside a VPC. `NodejsFunction` bundles each to CommonJS for `node24`, minified with source maps, with
+All seven run outside a VPC. `NodejsFunction` bundles each to CommonJS for `node24`, minified with source maps, with
 `externalModules: []`, so a function runs the AWS SDK the tests ran.
 
 ### Conventions in the code
@@ -114,18 +117,21 @@ All six run outside a VPC. `NodejsFunction` bundles each to CommonJS for `node24
 Alarms count `outcome` values through metric filters, and the runbook's query filters on them, so a renamed outcome
 silently stops its alarm.
 
-| `outcome`                                | Logged by                                  | Counted by                                             |
-| ---------------------------------------- | ------------------------------------------ | ------------------------------------------------------ |
-| `answered`, `not-covered`                | the chat function, for each answer         |                                                        |
-| `stream-error`, `answer-error`           | the chat function, with the error's `code` | `AnswersFailedAlarm`, when `code` is `unavailable`     |
-| `error`                                  | any API function: an unexpected error      | `AnswersFailedAlarm`, for the chat function's          |
-| `settle-error`, `write-error`            | the chat function, after an answer         | `WritesFailedAlarm`                                    |
-| `audit-read`                             | the audit function, for each read          |                                                        |
-| `parameter-error`                        | the chat function, when SSM cannot be read |                                                        |
-| `over-limit`                             | the chat function, with `caller`, `limit`  | `MonthlyBudgetNearlySpentAlarm`, `CallerCapSpentAlarm` |
-| `token-refused`                          | the authorizer, with its `reason`          |                                                        |
-| `started`, `job-running`, `job-complete` | the ingest run function                    |                                                        |
-| `job-failed`                             | the ingest run function                    | `IngestJobsFailedAlarm`                                |
+| `outcome`                                                  | Logged by                                                                                          | Counted by                                                 |
+| ---------------------------------------------------------- | -------------------------------------------------------------------------------------------------- | ---------------------------------------------------------- |
+| `answered`, `not-covered`                                  | the chat function, for each answer                                                                 |                                                            |
+| `stream-error`, `answer-error`                             | the chat function, with the error's `code`                                                         | `AnswersFailedAlarm`, when `code` is `unavailable`         |
+| `error`                                                    | any API function: an unexpected error                                                              | `AnswersFailedAlarm`, for the chat function's              |
+| `settle-error`, `write-error`                              | the chat function, after an answer                                                                 | `WritesFailedAlarm`                                        |
+| `audit-read`                                               | the audit function, for each read                                                                  |                                                            |
+| `parameter-error`                                          | the chat function, when SSM cannot be read                                                         |                                                            |
+| `over-limit`                                               | the chat function, with `caller`, `limit`                                                          | `MonthlyBudgetNearlySpentAlarm`, `CallerCapSpentAlarm`     |
+| `token-refused`                                            | the authorizer, with its `reason`                                                                  |                                                            |
+| `started`, `job-running`, `job-complete`                   | the ingest run function                                                                            |                                                            |
+| `job-failed`                                               | the ingest run function                                                                            | `IngestJobsFailedAlarm`                                    |
+| `accepted`, `ignored-not-indexed`, `ignored-older-release` | the dispatch function, for each announcement                                                       |                                                            |
+| `rejected-invalid`                                         | the dispatch function, with its `reason`                                                           | `DocsAnnouncementsRejectedAlarm`                           |
+| `start-failed`                                             | the dispatch function, when the release check or the start fails, with its `error`, then it throws | `IngestDispatchErrorsAlarm`, through the function's errors |
 
 `over-limit` is logged once a day for each caller and once a month for the month, by the first answer asked once spend
 has reached the `limit`: `caller`, the daily cap, or `month`, 95% of the month's budget. It carries `spentUsd` and
@@ -143,14 +149,16 @@ The query and audit functions' failures reach `ApiServerErrorsAlarm`, which coun
 The Sonar table, `OrcaSonarTable-<stage>`, is one DynamoDB table keyed `pk` and `sk`, paid per request and encrypted
 with the Sonar key. Items expire through `expiresAt`, in seconds since the epoch.
 
-| Item                         | `pk`                 | `sk`                               | Expires                        |
-| ---------------------------- | -------------------- | ---------------------------------- | ------------------------------ |
-| a caller's spend today       | `spend`              | `caller#<sub>#<YYYY-MM-DD>`        | 40 days after its last change  |
-| the month's spend            | `spend`              | `month#<YYYY-MM>`                  | 400 days after its last change |
-| a conversation's turn        | `conversation#<c_…>` | `turn#<ISO time>`, with `owner`    | after 30 days                  |
-| an exchange in the audit log | `audit#<c_…>`        | `<ISO time>#<x_…>`, with `auditPk` | after 30 days                  |
-| the stale mark               | `ingest`             | `stale`, with `at` and `revision`  | never                          |
-| the job started for the mark | `ingest`             | `job`, with `jobId` and `revision` | never                          |
+| Item                                  | `pk`                 | `sk`                                                | Expires                        |
+| ------------------------------------- | -------------------- | --------------------------------------------------- | ------------------------------ |
+| a caller's spend today                | `spend`              | `caller#<sub>#<YYYY-MM-DD>`                         | 40 days after its last change  |
+| the month's spend                     | `spend`              | `month#<YYYY-MM>`                                   | 400 days after its last change |
+| a conversation's turn                 | `conversation#<c_…>` | `turn#<ISO time>`, with `owner`                     | after 30 days                  |
+| an exchange in the audit log          | `audit#<c_…>`        | `<ISO time>#<x_…>`, with `auditPk`                  | after 30 days                  |
+| the stale mark                        | `ingest`             | `stale`, with `at` and `revision`                   | never                          |
+| the job started for the mark          | `ingest`             | `job`, with `jobId` and `revision`                  | never                          |
+| a site's newest docs release accepted | `ingest`             | `release#<slug>`, with `release`, `commit` and `at` | never                          |
+| a site's newest docs release written  | `ingest`             | `written#<slug>`, with `release`, `commit` and `at` | never                          |
 
 - The two spend counters change together in one transaction. A hold is never refused: a caller's or the month's
   counter over its limit gets `overAt`, set only where it is not set yet, so that one answer logs `over-limit` for it.
@@ -317,8 +325,10 @@ or `pnpm exec vitest run src/services/budget.test.ts` in `app/`. `make dev` allo
 | a docs host                                                                        | `DOCS_ORIGINS` here, in step with the docs site's hosts in `umccr/frontend-unimelb`                                                                                                                                                                                                                                                                                         |
 | the API's hostname (`/orcasonar/<stage>/hostname`) or base path (`API_BASE_PATH`)  | `SONAR_API_URLS` in `umccr/frontend-unimelb`'s `lib/docs/infra/config.ts`, which the chat panel and its Content-Security-Policy use, and the hostname and its certificate in `umccr-intelligence/orcasonar-<stage>`                                                                                                                                                         |
 | a stage stack's name (`stageStackName`)                                            | nothing else, but only before the first deploy: renaming the stateful stack creates a new, empty knowledge base and new buckets, and the pipelines take over the stacks by name                                                                                                                                                                                             |
-| `/orcasonar/<stage>/ingest-bucket-name`, the `docs/` prefix or the export's layout | `scripts/ingest-docs.sh`, which `make ingest-dev` runs                                                                                                                                                                                                                                                                                                                      |
-| a docs site, or its slug                                                           | `site_source` in `scripts/ingest-docs.sh`, in step with `umccr/frontend-unimelb`'s `lib/docs/infra/sites.ts`                                                                                                                                                                                                                                                                |
+| `/orcasonar/<stage>/ingest-bucket-name`, the `docs/` prefix or the export's layout | `scripts/ingest-docs.sh`, which `make ingest-dev` runs, and `EXPORT_COMMAND` and `INGEST_COMMAND` in `infrastructure/stage/docs-ingest.ts`                                                                                                                                                                                                                                  |
+| a docs site, or its slug                                                           | `INDEXED_SITES` in `infrastructure/stage/config.ts` and `site_source` in `scripts/ingest-docs.sh`, which a test keeps in step, in step with `umccr/frontend-unimelb`'s `lib/docs/infra/sites.ts`                                                                                                                                                                            |
+| the docs release announcement: its source, detail type, fields or bus              | `app/src/services/docs-ingest.ts` and `infrastructure/stage/docs-ingest.ts` here, and frontend-unimelb's publish step and forwarding rule, together; the bus's name is fixed once frontend-unimelb forwards to it                                                                                                                                                           |
+| the docs ingest pipeline's variables                                               | `DOCS_INGEST_PIPELINE_VARIABLES` in `infrastructure/stage/docs-ingest.ts` and `FETCH_VARIABLES` in `app/src/aws/codebuild.ts`                                                                                                                                                                                                                                               |
 | a pipeline's push filters                                                          | keep each list to 8 patterns, CodePipeline's limit (`MAX_TRIGGER_FILE_PATHS`); the pipeline construct refuses more                                                                                                                                                                                                                                                          |
 | the Swagger UI version                                                             | both of its hashes in `api-docs.ts`, with the command in the comment there                                                                                                                                                                                                                                                                                                  |
 

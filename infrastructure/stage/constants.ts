@@ -11,7 +11,8 @@ export const API_BASE_PATH = 'api/v1';
 
 /**
  * Where documents go in the ingest bucket: `docs/<slug>/<path>.md`, each with `<path>.md.metadata.json` beside it, as
- * docs-toolkit's `export-kb` writes them. `make ingest-dev` uploads them.
+ * docs-toolkit's `export-kb` writes them. The docs ingest pipeline writes each published release
+ * (`./docs-ingest.ts`), and `make ingest-dev` uploads from local checkouts.
  */
 export const DOCS_PREFIX = 'docs/';
 

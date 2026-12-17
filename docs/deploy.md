@@ -14,15 +14,16 @@ Both stages run in `umccr-intelligence-prod`: dev at `https://orcasonar.ccgcm.de
 `orcasonar.ccgcm.org` later ([step 7](#step-7-prod)). Two pipelines in the same account deploy the stage stacks, one
 pipeline for each stack.
 
-| Piece                                                                                                                                                                                                        | Deployed by                                                                                    |
-| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------- |
-| The stateful stack: the Sonar KMS key (`alias/orcasonar-<stage>`), both buckets, table `OrcaSonarTable-<stage>`, knowledge base and guardrail `orcasonar-<stage>`, its `/orcasonar/<stage>/` parameters      | the `OrcaSonarStateful` pipeline                                                               |
-| The stateless stack: the API `OrcaSonarApi-<stage>` at the stage's hostname with WAF, its DNS record, the six functions, budget `orcasonar-bedrock-<stage>` with its action, the alarms and the budget topic | the `OrcaSonarStateless` pipeline                                                              |
-| The pipelines, in the toolchain stacks `OrcaSonarStatefulStack` and `OrcaSonarStatelessStack`; each pipeline then updates itself from the code it builds                                                     | `pnpm cdk-stateful deploy` and `pnpm cdk-stateless deploy`, by hand, once                      |
-| The certificate, and the parameters that come from other accounts: the hostname, the DNS zone and its delegation role, the Cognito pool and clients                                                          | `umccr/infrastructure-unimelb`'s `umccr-intelligence/orcasonar-<stage>`                        |
-| API Gateway's CloudWatch role, which the access logs need: one for the whole account                                                                                                                         | `umccr/infrastructure-unimelb`'s `umccr-intelligence/orcasonar-dev`                            |
-| The GitHub connection the pipelines read the repository through, shared with the account, and `/github-connections/umccr/arn`, which names it                                                                | `umccr/infrastructure-unimelb`'s toolchain account and `umccr-intelligence/github-connections` |
-| The documents in the ingest bucket                                                                                                                                                                           | `make ingest-dev`, by hand                                                                     |
+| Piece                                                                                                                                                                                                                                                                     | Deployed by                                                                                                                     |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| The stateful stack: the Sonar KMS key (`alias/orcasonar-<stage>`), both buckets, table `OrcaSonarTable-<stage>`, knowledge base and guardrail `orcasonar-<stage>`, its `/orcasonar/<stage>/` parameters                                                                   | the `OrcaSonarStateful` pipeline                                                                                                |
+| The stateless stack: the API `OrcaSonarApi-<stage>` at the stage's hostname with WAF, its DNS record, the seven functions, budget `orcasonar-bedrock-<stage>` with its action, the alarms and the budget topic, and the [docs ingest pipeline](#the-docs-ingest-pipeline) | the `OrcaSonarStateless` pipeline                                                                                               |
+| The pipelines, in the toolchain stacks `OrcaSonarStatefulStack` and `OrcaSonarStatelessStack`; each pipeline then updates itself from the code it builds                                                                                                                  | `pnpm cdk-stateful deploy` and `pnpm cdk-stateless deploy`, by hand, once                                                       |
+| The certificate, and the parameters that come from other accounts: the hostname, the DNS zone and its delegation role, the Cognito pool and clients                                                                                                                       | `umccr/infrastructure-unimelb`'s `umccr-intelligence/orcasonar-<stage>`                                                         |
+| API Gateway's CloudWatch role, which the access logs need: one for the whole account                                                                                                                                                                                      | `umccr/infrastructure-unimelb`'s `umccr-intelligence/orcasonar-dev`                                                             |
+| The GitHub connection the pipelines read the repository through, shared with the account, and `/github-connections/umccr/arn`, which names it                                                                                                                             | `umccr/infrastructure-unimelb`'s toolchain account and `umccr-intelligence/github-connections`                                  |
+| The documents in the ingest bucket                                                                                                                                                                                                                                        | the docs ingest pipeline, for each release published to the stage's docs site; `make ingest-dev`, by hand, for the first upload |
+| The announcements of those releases, and the rule that forwards them to this account                                                                                                                                                                                      | `umccr/frontend-unimelb`'s docs site pipelines                                                                                  |
 
 The stage stacks' CloudFormation names start with the stage's ID, `Dev-OrcaSonarStatefulStack` and
 `Dev-OrcaSonarStatelessStack`, and `cdk deploy` selects them by construct path, `Dev/OrcaSonarStatefulStack` and
@@ -52,6 +53,41 @@ name a stack in full.
 
 `pnpm cdk-stage` builds the same stage stacks without a pipeline, under the same names, for an emergency
 ([by hand](#by-hand-in-an-emergency)).
+
+### The docs ingest pipeline
+
+Each release that `umccr/frontend-unimelb` publishes to the stage's docs site reaches the index without anyone running
+`make ingest-dev`. Every part of it on this side is in the stateless stack (`infrastructure/stage/docs-ingest.ts`):
+
+```text
+frontend-unimelb, after each publish ─▶ its default bus ─▶ its forwarding rule, through an IAM role
+  ─▶ orcasonar-docs-<stage>, this account's bus ─▶ AnnouncementRule ─▶ IngestDispatchFunction
+  ─▶ orcasonar-docs-fetch-<stage>: clone the commit, zip it to sources/<slug>/<commit>.zip
+  ─▶ OrcaSonarDocsIngest-<stage>: Source ─▶ Export (export-kb) ─▶ Ingest (sync into docs/<slug>/)
+  ─▶ the schedule's next ingestion job, as for make ingest-dev
+```
+
+- **The announcement**: an event with `source` `ccgcm.docs` and `detail-type` `Docs Site Published`, from
+  frontend-unimelb's account, whose `detail` names the stage, the site's slug and repository, the commit, the site's
+  release number, the docs-toolkit release and the site's settings file. The bus's policy accepts only that account,
+  source and detail type, and the rule passes on only the stage's own.
+- **The dispatch function** ingests only the sites in `INDEXED_SITES` (`infrastructure/stage/config.ts`), each from
+  the repository listed there, and ignores the others. It keeps each site's newest release in the table, and ignores
+  an older one: frontend-unimelb announces after every publish step that ran, including one that published nothing
+  new. Then it starts the fetch build on the release's repository and commit.
+- **The fetch build** clones that commit through the shared GitHub connection the pipelines use, zips it without
+  `.git`, and starts the pipeline on that object. Nothing else starts the pipeline: it has no trigger of its own.
+- **The pipeline** runs one release at a time (`QUEUED`). `Export` installs the announced docs-toolkit release, a tag
+  or a full commit, never the latest, exports the site with `export-kb` and points its links at the stage's docs site;
+  it cannot write the ingest bucket. `Ingest` mirrors the export into `docs/<slug>/`, the only prefix its role may
+  write, and refuses to delete more than half of a site's documents unless the run's `ALLOW_MASS_DELETE` is `1`
+  ([runbook](runbook.md#a-docs-ingest-run-failed)). Neither starts an ingestion job: the schedule does.
+- **The sources** stay 30 days in the stack's source bucket, so a run can be started again on the same object.
+
+To index another site, add it to `INDEXED_SITES` and to `site_source` in `scripts/ingest-docs.sh`, which a test keeps
+in step, with a repository in the `umccr` organisation, which the connection reaches; then upload it once with
+`make ingest-dev SITES=<slug>`, or wait for its next release. Removing a site leaves its documents
+([runbook](runbook.md#remove-a-sites-documents)).
 
 ## Before you start
 
@@ -92,7 +128,8 @@ Data retention was `inherit`.
 2. Pre-flight checks, read-only
 3. The stateful pipeline: deploy it; its first run deploys dev's stateful stack
 4. The stateless pipeline: deploy it once step 3's run has deployed dev; its first run deploys dev's stateless stack
-5. Upload the documents: make ingest-dev
+5. Documents: upload them with make ingest-dev; run the docs ingest pipeline once by hand; then deploy
+   frontend-unimelb's forwarding to the bus, never before step 4 has created it
 6. Connect docs.ccgcm.dev: try the API with a token; once dev runs from main, point the chat panel at it
 7. prod: later
 ```
@@ -469,6 +506,12 @@ curl -sI -X OPTIONS "$API/chat" -H 'Origin: https://docs.ccgcm.dev' \
 
 ## Step 5: Documents
 
+Two things write the documents: `make ingest-dev`, by hand, which uploads every site once now, and the
+[docs ingest pipeline](#the-docs-ingest-pipeline), which ingests each release published after that
+([from each release](#from-each-release)).
+
+### The first upload
+
 `make ingest-dev` exports the docs sites with docs-toolkit's `export-kb`, and uploads them under `docs/<slug>/` in dev's
 ingest bucket. It is shaped like `umccr/frontend-unimelb`'s `make publish-dev`, which publishes the same sites to
 docs.ccgcm.dev, with the same switches and the same checkouts, so the index and the site show the same commits.
@@ -521,13 +564,78 @@ aws bedrock-agent get-ingestion-job --knowledge-base-id "$KB" --data-source-id "
   --ingestion-job-id <ingestionJobId> --query 'ingestionJob.[status, failureReasons, statistics]'
 ```
 
+### From each release
+
+Step 4 created the bus `orcasonar-docs-dev` and everything behind it. Creating `OrcaSonarDocsIngest-dev` may start it
+once, with no source object: that run fails at Source on `sources/unset.zip`, and nothing is wrong. Two things remain,
+in this order.
+
+**1. Run the pipeline once, by hand.** Cloning through the GitHub connection shared with this account was confirmed
+on 2026-12-17; this run checks the deployed fetch build and pipeline end to end before any announcement arrives. Start
+it as the dispatch function would, on a commit that docs.ccgcm.dev already shows, so the index does not move off the site: here `docs-platform`'s
+`main`, once pulled, after `make publish-dev` published it. `RELEASE` `0` marks a run started by hand, which `Ingest`
+writes whichever release it wrote before; `TOOLKIT_REF` is the docs-toolkit release the docs site pins, a tag such as `v1.0.0` or a full
+commit.
+
+```sh
+export AWS_PROFILE=umccr-intelligence-prod-admin AWS_REGION=ap-southeast-2
+# As JSON, which the CLI filters after reading every page; as text it filters each page.
+F=$(aws lambda list-functions --output json \
+  --query "Functions[?contains(FunctionName, 'IngestDispatch')].FunctionName | [0] || ''" | tr -d '"')
+CONNECTION=$(aws lambda get-function-configuration --function-name "${F:?no dispatch function}" --output text \
+  --query "Environment.Variables.CONNECTION_ARN || ''")
+BUILDSPEC=$(aws lambda get-function-configuration --function-name "$F" --output text \
+  --query "Environment.Variables.FETCH_BUILDSPEC || ''")
+COMMIT=$(git -C ../../docs-platform/main rev-parse HEAD)
+# An empty buildspec override would run the repository's own buildspec.yml: ${…:?} stops the command instead.
+aws codebuild start-build --project-name orcasonar-docs-fetch-dev --query build.id --output text \
+  --source-type-override GITHUB --source-location-override https://github.com/umccr/docs-platform.git \
+  --source-version "$COMMIT" --source-auth-override "type=CODECONNECTIONS,resource=${CONNECTION:?no connection}" \
+  --buildspec-override "${BUILDSPEC:?no buildspec}" \
+  --environment-variables-override name=SLUG,value=platform name=REPO,value=umccr/docs-platform \
+  name=COMMIT,value="$COMMIT" name=RELEASE,value=0 name=CONFIG_PATH,value=docs-site.yml \
+  name=TOOLKIT_REF,value=<the pinned docs-toolkit release>
+aws codebuild batch-get-builds --ids <the build ID> --query 'builds[0].[buildStatus, phases[].[phaseType, phaseStatus]]'
+aws codepipeline list-pipeline-executions --pipeline-name OrcaSonarDocsIngest-dev --max-items 1 \
+  --query 'pipelineExecutionSummaries[0].[status, pipelineExecutionId]'   # InProgress, then Succeeded
+```
+
+The build succeeds and starts a run of `OrcaSonarDocsIngest-dev`; the run's `Ingest` log says
+`platform: <n> documents; <m> objects under docs/platform/, <d> to delete`, with few deletions on the commit
+`make ingest-dev` uploaded. If the build fails in `DOWNLOAD_SOURCE`, the fetch project's role lacks a connection
+permission, or `/github-connections/umccr/arn` no longer names the shared connection: fix that before deploying
+frontend-unimelb's forwarding.
+
+**2. Deploy frontend-unimelb's forwarding.** Its docs site pipelines announce each publish on its default bus, and a
+rule forwards the announcements to `arn:aws:events:ap-southeast-2:<this account>:event-bus/orcasonar-docs-dev`
+through a role allowed `events:PutEvents` on it. Its guide is frontend-unimelb's `docs/docs-deploy.md`. Deployed
+before the bus existed, the rule would have had nowhere to deliver: EventBridge retries a failed delivery, then drops
+it, and nothing here would know. Then, read-only:
+
+```sh
+aws events describe-event-bus --name orcasonar-docs-dev --query Policy --output text   # frontend-unimelb's account only, with the source and detail type
+```
+
+After the next publish of an indexed site, the dispatch function's log says what it did with each announcement. In
+CloudWatch Logs Insights, on its log group:
+
+```text
+fields @timestamp, outcome, slug, release, commit, buildId, reason, error
+| filter ispresent(outcome)
+| sort @timestamp desc
+```
+
+`accepted` names the fetch build it started; `ignored-older-release` and `ignored-not-indexed` are expected for a
+publish that published nothing new and for a site OrcaSonar does not index. Then the pipeline's run succeeds, and the
+schedule's next job ingests the release.
+
 ## Step 6: Connect docs.ccgcm.dev
 
 docs.ccgcm.dev signs readers in with `ccgcm-auth-dev`, and its chat panel calls the API named in its configuration.
 
 ### Try it with a token
 
-Sign in on `https://docs.ccgcm.dev/` and open the chat panel; until the next part, the panel still calls another API.
+Sign in on `https://docs.ccgcm.dev/` and open the chat panel.
 In the browser's developer console, run `copy(await window.umccrDocsAuth.getIdToken())`. The token is the reader's for
 an hour; never paste it anywhere but your terminal.
 
@@ -546,6 +654,8 @@ streams `meta`, then `delta` events, then `citations` and `done`, as [api.md](ap
 model agreements are accepted ([model access](#model-access)), it answers `unavailable`.
 
 ### The chat panel
+
+Done for dev on 2026-12-16 (umccr/frontend-unimelb #3): the panel calls `https://orcasonar.ccgcm.dev/api/v1`.
 
 Do this once dev runs from `main`, not from a branch, so that the docs site calls a deployment that later deploys keep.
 Until then the panel calls old beta, `https://sonar.dev.umccr.org/api/v1`, so switch it before old beta is deleted.
@@ -580,7 +690,9 @@ updates itself with a `Prod` stage after `Dev`, which opens with the `PromoteToP
 pipeline's first, and the stateless pipeline's once the stateful `Prod` has succeeded. An approval left for 60 minutes
 fails its run; `aws codepipeline start-pipeline-execution` starts the pipeline again. The Claude model agreements need
 nothing more: they cover the account. `scripts/ingest-docs.sh` knows dev only, so it needs prod added before prod's
-documents.
+documents. Prod's docs ingest pipeline is ready, on the bus `orcasonar-docs-prod`, with links pointed at
+`https://docs.ccgcm.org`; it ingests nothing until frontend-unimelb forwards prod's announcements to it, after the
+same clone test with `-prod` names.
 
 In prod, the stateful stack's KMS key, buckets and table are retained if the stack is deleted, and the table has
 deletion protection.
@@ -707,6 +819,9 @@ Before calling a stage done:
 - [ ] A token from any client but the stage's docs and portal clients gets 401.
 - [ ] After `make ingest-dev`, documents are under `docs/<slug>/`, and the ingestion job ends with
       `numberOfDocumentsFailed` 0.
+- [ ] The hand-started fetch build succeeded, and its `OrcaSonarDocsIngest-dev` run `Succeeded`
+      ([from each release](#from-each-release)). Once frontend-unimelb forwards, a publish of an indexed site logs
+      `accepted` in the dispatch function, and its run succeeds.
 - [ ] `/search` returns passages with titles and `https://docs.ccgcm.dev/…` URLs: the index reads the metadata, and
       the links were rewritten.
 - [ ] The chat panel answers with sources, once the Claude model agreements are accepted. Before the first ingestion,
@@ -725,27 +840,33 @@ Before calling a stage done:
 
 ## Troubleshooting
 
-| Symptom                                                                                                                 | Likely cause                                                                                                                | Fix                                                                                                                          |
-| ----------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
-| The stateless `Dev` fails: parameter `/orcasonar/dev/...` not found                                                     | the stateful pipeline has not deployed dev yet, or the `orcasonar-dev` unit is not applied                                  | [step 3](#step-3-the-stateful-pipeline), or [the unit](#the-terraform-unit); then retry the stage                            |
-| The stateless deploy fails on the API stage: no CloudWatch Logs role set for the account                                | API Gateway's account has no CloudWatch role                                                                                | apply the `orcasonar-dev` unit                                                                                               |
-| The custom domain fails: certificate                                                                                    | the certificate is not issued, not in ap-southeast-2, or does not cover the hostname                                        | [step 2](#step-2-pre-flight-checks)                                                                                          |
-| The alias record fails (`ApiAlias`)                                                                                     | the delegation role does not trust this account, or may not write that record in the zone                                   | check `ApexCcgcmDevRoute53Role` in `umccr-dns-prod`; the failed deploy rolls back                                            |
-| The knowledge base fails to create                                                                                      | permissions for the managed vector store and the Sonar key                                                                  | the stack event's reason                                                                                                     |
-| A stage stack is in `ROLLBACK_COMPLETE`                                                                                 | its first deploy failed and rolled back; CloudFormation cannot update it                                                    | delete the stack, fix the cause, and run the pipeline again ([runbook](runbook.md#a-pipeline-run-failed))                    |
-| A pipeline's `Source` fails                                                                                             | the connection is not `AVAILABLE`, or the AWS Connector app may not read `umccr/orcasonar`                                  | [the GitHub connection](#the-github-connection)                                                                              |
-| A push starts no run                                                                                                    | it changed only files the pipeline ignores, or went to a branch other than `PIPELINE_BRANCH`                                | [the pipelines](#the-pipelines); `aws codepipeline start-pipeline-execution --name <pipeline>` runs one anyway               |
-| A pipeline changes back after a toolchain deploy                                                                        | the toolchain stack was deployed from a checkout other than the pushed commit, and `UpdatePipeline` restored the pushed one | push the change, then let the pipeline update itself                                                                         |
-| `make ingest-dev` stops: cannot read `/orcasonar/dev/ingest-bucket-name`                                                | the stateful stack is not deployed, or the profile is another account                                                       | [step 3](#step-3-the-stateful-pipeline); check `AWS_PROFILE`                                                                 |
-| `make ingest-dev` stops: uploading would delete more than half of a site's documents                                    | a site was restructured, or exported from the wrong checkout                                                                | check the checkout; for a restructure, `ALLOW_MASS_DELETE=1`                                                                 |
-| `/chat` answers `unavailable`, with `AccessDeniedException` in the logs                                                 | model access, or the budget action attached `BudgetDenyPolicy` to the chat role                                             | step 1; the [runbook](runbook.md#spend-went-over-a-limit)                                                                    |
-| `/chat` answers `unavailable`; the log's `detail` says "explicit deny in a service control policy"                      | the organisation's region policy refuses ap-southeast-4, where the `au.` profile sends some answers                         | [the region policy](#the-organisations-region-policy): an organisation administrator adds the exception                      |
-| `/chat` answers `unavailable`; the log's `detail` says "not authorized to perform the required AWS Marketplace actions" | the account has not accepted the agreement of the model the chat function answers with, which may not be the one accepted   | [model access](#model-access): check the function's `ANSWER_MODEL_ID`, and an account administrator accepts that model, once |
-| The browser blocks the chat with a CORS error                                                                           | the page's host is not in `DOCS_ORIGINS` or `PORTAL_ORIGINS` for the stage                                                  | `infrastructure/stage/config.ts`, in step with frontend-unimelb's `SONAR_API_URLS`                                           |
-| Every call gets 401 with a fresh token                                                                                  | the token was issued to a client the authorizer does not allow, or by another pool                                          | sign in on the stage's docs or portal host; the authorizer's log says why ([runbook](runbook.md#an-alarm-fired))             |
-| 403 from every call                                                                                                     | WAF blocked the address: the rate limit or a managed rule                                                                   | the web ACL's sampled requests in the console                                                                                |
-| `/audit/…` answers 403 to someone who should read it                                                                    | their token carries none of the stage's `AUDIT_GROUP`                                                                       | the [runbook](runbook.md#read-the-audit-log)                                                                                 |
-| Documents are uploaded but never searchable                                                                             | the ingestion scheduler is not running, or the job failed                                                                   | the [runbook](runbook.md#the-index-is-stale)                                                                                 |
+| Symptom                                                                                                                 | Likely cause                                                                                                                                                                         | Fix                                                                                                                          |
+| ----------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------- |
+| The stateless `Dev` fails: parameter `/orcasonar/dev/...` not found                                                     | the stateful pipeline has not deployed dev yet, or the `orcasonar-dev` unit is not applied                                                                                           | [step 3](#step-3-the-stateful-pipeline), or [the unit](#the-terraform-unit); then retry the stage                            |
+| The stateless deploy fails on the API stage: no CloudWatch Logs role set for the account                                | API Gateway's account has no CloudWatch role                                                                                                                                         | apply the `orcasonar-dev` unit                                                                                               |
+| The custom domain fails: certificate                                                                                    | the certificate is not issued, not in ap-southeast-2, or does not cover the hostname                                                                                                 | [step 2](#step-2-pre-flight-checks)                                                                                          |
+| The alias record fails (`ApiAlias`)                                                                                     | the delegation role does not trust this account, or may not write that record in the zone                                                                                            | check `ApexCcgcmDevRoute53Role` in `umccr-dns-prod`; the failed deploy rolls back                                            |
+| The knowledge base fails to create                                                                                      | permissions for the managed vector store and the Sonar key                                                                                                                           | the stack event's reason                                                                                                     |
+| A stage stack is in `ROLLBACK_COMPLETE`                                                                                 | its first deploy failed and rolled back; CloudFormation cannot update it                                                                                                             | delete the stack, fix the cause, and run the pipeline again ([runbook](runbook.md#a-pipeline-run-failed))                    |
+| A pipeline's `Source` fails                                                                                             | the connection is not `AVAILABLE`, or the AWS Connector app may not read `umccr/orcasonar`                                                                                           | [the GitHub connection](#the-github-connection)                                                                              |
+| A push starts no run                                                                                                    | it changed only files the pipeline ignores, or went to a branch other than `PIPELINE_BRANCH`                                                                                         | [the pipelines](#the-pipelines); `aws codepipeline start-pipeline-execution --name <pipeline>` runs one anyway               |
+| A pipeline changes back after a toolchain deploy                                                                        | the toolchain stack was deployed from a checkout other than the pushed commit, and `UpdatePipeline` restored the pushed one                                                          | push the change, then let the pipeline update itself                                                                         |
+| `make ingest-dev` stops: cannot read `/orcasonar/dev/ingest-bucket-name`                                                | the stateful stack is not deployed, or the profile is another account                                                                                                                | [step 3](#step-3-the-stateful-pipeline); check `AWS_PROFILE`                                                                 |
+| `make ingest-dev` stops: uploading would delete more than half of a site's documents                                    | a site was restructured, or exported from the wrong checkout                                                                                                                         | check the checkout; for a restructure, `ALLOW_MASS_DELETE=1`                                                                 |
+| `/chat` answers `unavailable`, with `AccessDeniedException` in the logs                                                 | model access, or the budget action attached `BudgetDenyPolicy` to the chat role                                                                                                      | step 1; the [runbook](runbook.md#spend-went-over-a-limit)                                                                    |
+| `/chat` answers `unavailable`; the log's `detail` says "explicit deny in a service control policy"                      | the organisation's region policy refuses ap-southeast-4, where the `au.` profile sends some answers                                                                                  | [the region policy](#the-organisations-region-policy): an organisation administrator adds the exception                      |
+| `/chat` answers `unavailable`; the log's `detail` says "not authorized to perform the required AWS Marketplace actions" | the account has not accepted the agreement of the model the chat function answers with, which may not be the one accepted                                                            | [model access](#model-access): check the function's `ANSWER_MODEL_ID`, and an account administrator accepts that model, once |
+| The browser blocks the chat with a CORS error                                                                           | the page's host is not in `DOCS_ORIGINS` or `PORTAL_ORIGINS` for the stage                                                                                                           | `infrastructure/stage/config.ts`, in step with frontend-unimelb's `SONAR_API_URLS`                                           |
+| Every call gets 401 with a fresh token                                                                                  | the token was issued to a client the authorizer does not allow, or by another pool                                                                                                   | sign in on the stage's docs or portal host; the authorizer's log says why ([runbook](runbook.md#an-alarm-fired))             |
+| 403 from every call                                                                                                     | WAF blocked the address: the rate limit or a managed rule                                                                                                                            | the web ACL's sampled requests in the console                                                                                |
+| `/audit/…` answers 403 to someone who should read it                                                                    | their token carries none of the stage's `AUDIT_GROUP`                                                                                                                                | the [runbook](runbook.md#read-the-audit-log)                                                                                 |
+| Documents are uploaded but never searchable                                                                             | the ingestion scheduler is not running, or the job failed                                                                                                                            | the [runbook](runbook.md#the-index-is-stale)                                                                                 |
+| A site was published, and the dispatch function logged nothing                                                          | frontend-unimelb's forwarding rule is not deployed, its role may not put events on the bus, or the event's account, source or detail type differ, which the bus's policy refuses     | the rule's `FailedInvocations` in frontend-unimelb's account; `aws events describe-event-bus --name orcasonar-docs-dev` here |
+| The dispatch function logs `rejected-invalid`; `DocsAnnouncementsRejectedAlarm`                                         | the announcement does not match the contract, is for another stage, or names a listed site with another repository                                                                   | its `reason`; [the docs ingest pipeline](#the-docs-ingest-pipeline) has the contract, which frontend-unimelb must follow     |
+| The dispatch function logs `ignored-not-indexed`                                                                        | the site is not in `INDEXED_SITES`                                                                                                                                                   | expected for a site OrcaSonar does not index; to index it, [add it](#the-docs-ingest-pipeline)                               |
+| Every release of a site logs `ignored-older-release`                                                                    | the table holds a higher release than the docs site's, as when the site's releases started again                                                                                     | the [runbook](runbook.md#a-docs-ingest-run-failed)                                                                           |
+| The fetch build fails in `DOWNLOAD_SOURCE`                                                                              | CodeBuild cannot clone through the shared connection, or the AWS Connector app may not read the site's repository                                                                    | [from each release](#from-each-release); [the GitHub connection](#the-github-connection)                                     |
+| A docs ingest run fails                                                                                                 | `Export`: the toolkit release is not a tag or full commit, or is older than `v1.0.0`, or the export has no documents; `Ingest`: it would delete more than half of a site's documents | the [runbook](runbook.md#a-docs-ingest-run-failed)                                                                           |
 
 ## Teardown
 
@@ -778,7 +899,9 @@ deletion protection; remove those by hand only after a deliberate decision.
    `umccr-intelligence/README.md`).
 
 4. **The docs side**: point `SONAR_API_URLS` elsewhere in frontend-unimelb, or its chat panel reports that it cannot
-   answer.
+   answer, and remove its rule that forwards announcements to `orcasonar-docs-<stage>`, ideally before step 2.
+   The docs ingest pipeline's source bucket and artifact bucket are retained with the stateless stack's deletion:
+   empty them, every object version included, and delete them.
 
 The old deployment in the UMCCR accounts is retired separately, by stack name, never with these commands, which aim at
 `umccr-intelligence-prod`.

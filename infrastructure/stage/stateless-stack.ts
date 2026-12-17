@@ -62,6 +62,7 @@ import { CrossAccountRoute53RecordSet } from 'cdk-cross-account-route53';
 import { Construct } from 'constructs';
 import { addGitCommitIdOutput, resolveGitCommitId } from '../shared/git-commit';
 import { platformParameters } from '../shared/platform';
+import { githubConnectionParameter } from '../toolchain/deployment-pipeline';
 import { openApiDocument, SCHEMA_PATH, swaggerUiPage } from './api-docs';
 import {
   API_BASE_PATH,
@@ -71,8 +72,10 @@ import {
   DOCS_PREFIX,
   metricNamespace,
   REPO_ROOT,
+  REPOSITORY,
   ssmParameters,
 } from './constants';
+import { DocsIngest, docsFetchProjectName, fetchBuildSpec } from './docs-ingest';
 
 export interface OrcaSonarBudget {
   /** The month's budget for model calls and retrieval, in US dollars. */
@@ -115,6 +118,17 @@ export interface OrcaSonarStatelessStackProps extends StackProps {
    * caller the authorizer accepts.
    */
   readonly auditGroup: string;
+  /** The docs ingest pipeline's settings (`./docs-ingest.ts`). */
+  readonly docsIngest: OrcaSonarDocsIngest;
+}
+
+export interface OrcaSonarDocsIngest {
+  /** The sites OrcaSonar indexes: slug to GitHub repository, all in the umccr organisation. */
+  readonly sites: Readonly<Record<string, string>>;
+  /** The stage's docs site, where the export's links are pointed. */
+  readonly siteOrigin: string;
+  /** The frontend account, whose `DocsSites` pipeline announces each published release. */
+  readonly publisherAccount: string;
 }
 
 const NODE_RUNTIME = Runtime.NODEJS_24_X;
@@ -381,6 +395,7 @@ export class OrcaSonarStatelessStack extends Stack {
       knowledgeBaseId,
       dataSourceId: parameter(names.dataSourceId),
     });
+    this.docsIngest(props, { table, ingestBucket, keyArn: key.keyArn });
     this.budget(props, chat.role as Role, this.budgetTopic(props));
     // The topic is the account's, made with the stage's AWS Chatbot channel configuration: the stack only names it as
     // an alarm action, and never sets its policy, whose default lets the account's alarms publish.
@@ -881,6 +896,85 @@ export class OrcaSonarStatelessStack extends Stack {
       evaluationPeriods: 1,
       comparisonOperator: ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
       treatMissingData: TreatMissingData.NOT_BREACHING,
+    });
+  }
+
+  /**
+   * The docs ingest pipeline (`./docs-ingest.ts`): each release of an indexed site that umccr/frontend-unimelb
+   * announces is exported and written under `docs/<slug>/`, where `ingestion` above picks it up. The dispatch function
+   * checks each announcement and keeps the newest release accepted for each site in the table, beside the ingestion
+   * state.
+   */
+  private docsIngest(
+    props: OrcaSonarStatelessStackProps,
+    parts: {
+      table: ReturnType<typeof Table.fromTableAttributes>;
+      ingestBucket: ReturnType<typeof Bucket.fromBucketAttributes>;
+      keyArn: string;
+    }
+  ): void {
+    const { sites, siteOrigin, publisherAccount } = props.docsIngest;
+    // The fetch build clones through the umccr organisation's connection, which reaches no other organisation.
+    const organisation = REPOSITORY.split('/')[0]!;
+    for (const [slug, repository] of Object.entries(sites)) {
+      if (repository.split('/')[0] !== organisation) {
+        throw new Error(
+          `Indexed site ${slug} is ${repository}, outside the ${organisation} organisation`
+        );
+      }
+    }
+    const connectionArn = StringParameter.valueForStringParameter(
+      this,
+      githubConnectionParameter(REPOSITORY)
+    );
+
+    const dispatch = this.function('IngestDispatchFunction', 'ingest-dispatch.ts', props, {
+      // Room for a cold start, then DynamoDB and StartBuild.
+      timeout: Duration.seconds(15),
+      memorySize: 256,
+      environment: {
+        STAGE: props.stageSlug,
+        TABLE_NAME: parts.table.tableName,
+        PUBLISHER_ACCOUNT: publisherAccount,
+        INDEXED_SITES: JSON.stringify(sites),
+        FETCH_PROJECT_NAME: docsFetchProjectName(props.stageSlug),
+        CONNECTION_ARN: connectionArn,
+        FETCH_BUILDSPEC: JSON.stringify(fetchBuildSpec()),
+      },
+    });
+    // DocsIngest grants it one conditional update of its own item per announcement, and the fetch build's start.
+    new DocsIngest(this, 'DocsIngest', {
+      stageSlug: props.stageSlug,
+      siteOrigin,
+      publisherAccount,
+      connectionArn,
+      ingestBucket: parts.ingestBucket,
+      keyArn: parts.keyArn,
+      table: parts.table,
+      dispatchFunction: dispatch,
+      logRetention: props.logRetention,
+    });
+
+    // EventBridge invokes it asynchronously: up to three attempts for one announcement. This fires on the first that
+    // fails, so a retry may have started the build since.
+    new Alarm(this, 'IngestDispatchErrorsAlarm', {
+      alarmDescription:
+        'OrcaSonar could not check an announced docs release or start its fetch build: the dispatch function logs ' +
+        'why, as outcome start-failed. Lambda tries twice more within minutes; with no later accepted line for the ' +
+        "same eventId, the release reaches the index with the site's next one, or a run started by hand",
+      metric: dispatch.metricErrors({ period: Duration.hours(1) }),
+      threshold: 1,
+      evaluationPeriods: 1,
+      comparisonOperator: ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+      treatMissingData: TreatMissingData.NOT_BREACHING,
+    });
+    this.outcomeAlarm('DocsAnnouncementsRejected', dispatch, {
+      description:
+        'OrcaSonar refused a docs release announcement: malformed, for another stage, or naming a listed site with ' +
+        'another repository. The dispatch function logs why, as outcome rejected-invalid, and starts nothing',
+      pattern: FilterPattern.stringValue('$.outcome', '=', 'rejected-invalid'),
+      threshold: 1,
+      period: Duration.hours(1),
     });
   }
 

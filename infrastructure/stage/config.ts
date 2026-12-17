@@ -60,6 +60,34 @@ export const DOCS_ORIGINS: Record<OrcaSonarStage, string[]> = {
 };
 
 /**
+ * The docs sites OrcaSonar indexes, by slug, with the GitHub repository each comes from: opt-in, so a site published on
+ * the docs site reaches what OrcaSonar can quote only once it is listed here. The slugs are those of
+ * umccr/frontend-unimelb's `lib/docs/infra/sites.ts`, and the list is `scripts/ingest-docs.sh`'s (`site_source` and
+ * the default `SITES`), which a test checks. The docs ingest pipeline ignores an announced release of any other site,
+ * and refuses one whose repository differs from this list's.
+ */
+export const INDEXED_SITES: Readonly<Record<string, string>> = {
+  platform: 'umccr/docs-platform',
+  'management-knowledgebase': 'umccr/management-knowledgebase',
+  orcasonar: 'umccr/orcasonar',
+};
+
+/**
+ * Each stage's docs site, which serves the same paths as docs.umccr.org: the docs ingest pipeline points an export's
+ * links there, as `make ingest-dev` does, so a citation opens the page the reader can sign in to.
+ */
+export const DOCS_SITE_ORIGIN: Record<OrcaSonarStage, string> = {
+  DEV: 'https://docs.ccgcm.dev',
+  PROD: 'https://docs.ccgcm.org',
+};
+
+/**
+ * `umccr-frontend-prod`, whose `DocsSites` pipeline (umccr/frontend-unimelb) announces each release it publishes. The
+ * only account the docs ingest pipeline's event bus accepts announcements from.
+ */
+export const DOCS_PUBLISHER_ACCOUNT = '062700129539';
+
+/**
  * The portal's hosts, whose apps call the API, as the OrcaSonar Console will once it moves there. A portal app run on a
  * developer's machine calls the API through its dev server's proxy, so it needs no origin here.
  */
@@ -168,4 +196,9 @@ export const getOrcaSonarStatelessStackProps = (
   alertEmails: ALERT_EMAILS[stage],
   alertsTopicName: ALERTS_TOPIC_NAMES[stage],
   auditGroup: AUDIT_GROUP[stage],
+  docsIngest: {
+    sites: INDEXED_SITES,
+    siteOrigin: DOCS_SITE_ORIGIN[stage],
+    publisherAccount: DOCS_PUBLISHER_ACCOUNT,
+  },
 });

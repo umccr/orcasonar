@@ -34,7 +34,8 @@ notetaker) and Orcasound, an existing orca hydrophone project.
 
 ## At a glance
 
-Callers reach OrcaSonar only through the API, and only `make ingest-dev` writes into it.
+Callers reach OrcaSonar only through the API. Documents come in through the docs ingest pipeline, for each published
+docs release, and `make ingest-dev`, by hand.
 [architecture.md](architecture.md#components) describes each part.
 
 ```mermaid
@@ -60,7 +61,7 @@ flowchart TB
     end
 
     claude["Claude Haiku 5.5 on Bedrock<br/>au. profile: Sydney and Melbourne"]
-    publish["make ingest-dev<br/>export-kb, then aws s3 sync"]
+    publish["Docs ingest pipeline, per release;<br/>make ingest-dev, by hand:<br/>export-kb, then aws s3 sync"]
 
     panel -- "HTTPS" --> waf
     later -.-> waf
@@ -146,15 +147,27 @@ sequenceDiagram
 
 ## Ingestion
 
-OrcaSonar reads neither GitHub nor the docs sites: `make ingest-dev` exports each site's pages from its checkout and
-uploads them to the ingest bucket, and OrcaSonar indexes whatever is there. Ingestion jobs on one data source cannot
-overlap, and an upload changes many objects, so a scheduled check starts one job at a time rather than one per change.
-An upload is usually searchable within about 20 minutes. Later, a pipeline that each docs repository starts will
-upload instead. [architecture.md](architecture.md#ingestion) has the mechanism and the metadata format.
+OrcaSonar indexes whatever is under `docs/` in the ingest bucket, and two things put it there. The docs ingest
+pipeline ingests each release that frontend-unimelb publishes to the stage's docs site: frontend-unimelb announces the
+release on OrcaSonar's event bus, and OrcaSonar fetches the commit and exports it itself, so frontend-unimelb needs no
+access to this account, and OrcaSonar decides which sites it indexes. `make ingest-dev` does the same by hand, from
+local checkouts. Ingestion jobs on one data source cannot overlap, and an upload changes many objects, so a scheduled
+check starts one job at a time rather than one per change. An upload is usually searchable within about 20 minutes.
+[architecture.md](architecture.md#ingestion) has the mechanism and the metadata format.
+
+Frontend-unimelb announces after every publish step that ran, including one that published nothing new, and two
+announcements can arrive out of order, so the dispatch function keeps each site's newest release with a conditional
+write and ignores older ones. Releases accepted minutes apart can still reach the pipeline in the order their fetch
+builds finished, so `Ingest`, where runs go one at a time, does the same with the newest release it wrote. A release that fails to start is retried by Lambda and raises an alarm; one that is
+malformed is refused, logged and alarmed without a retry, which could not fix it.
 
 ```mermaid
 flowchart TB
-    build["make ingest-dev<br/>export-kb from each checkout's HEAD"] --> publish["aws s3 sync, one site<br/>links pointed at docs.ccgcm.dev"]
+    announce(["frontend-unimelb publishes a release"]) -- "event bus orcasonar-docs-#lt;stage#gt;" --> dispatch["Dispatch Lambda<br/>listed site, newer release?"]
+    dispatch -- "StartBuild" --> fetch["Fetch build<br/>clones the commit"]
+    fetch -- "zip in the source bucket" --> pipeline["Docs ingest pipeline<br/>Export: export-kb at the announced toolkit release"]
+    pipeline --> publish
+    build["make ingest-dev, by hand<br/>export-kb from each checkout's HEAD"] --> publish["aws s3 sync, one site<br/>links pointed at the stage's docs site"]
     publish -- "put and delete<br/>docs/#lt;slug#gt;/…md and .metadata.json" --> bucket[("Ingest bucket<br/>versioned, Sonar key")]
     bucket -. "EventBridge: object created<br/>or deleted under docs/" .-> mark["Ingest mark Lambda"]
     mark -- "mark stale, with the change's event ID" --> flag[("Sonar table<br/>stale mark, started job")]
@@ -181,7 +194,10 @@ Making it enforceable rather than a default:
    `umccr-intelligence-prod`: an organisation administrator's decision.
 2. **Only the models we chose.** The chat role may stream only from the `au.` profiles for Haiku 5.5 and Sonnet 5.5,
    and the models behind them in Sydney and Melbourne.
-3. **No outside sources.** Only the ingest bucket feeds the knowledge base, and nothing outside AWS is called.
+3. **No outside sources.** Only the ingest bucket feeds the knowledge base, and no request calls anything outside AWS.
+   The docs ingest pipeline's builds do reach GitHub, for the site's commit and the docs toolkit, and the npm
+   registry, for the toolkit's locked dependencies. A site's checkout can be private: it is kept 30 days, under the
+   pipeline's own key.
 4. **No anonymous access.** Every route that reaches a function needs a token. A WAF allowlist of university and VPN
    ranges is the middle option before a private API, though it blocks readers at home without the VPN.
 5. **Private network paths, optional.** VPC endpoints for `bedrock-runtime` and `bedrock-agent-runtime` would cost
@@ -198,13 +214,14 @@ embedding model run in Sydney. That gives up the managed reranker and hybrid sea
 Answers are almost the whole bill. After about $2 a month of fixed costs, $48 is left for questions: about $1.60
 a day.
 
-| Item                                              | Price                                                                                                |
-| ------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
-| Claude Haiku 5.5, `au.` profile                   | $0.11 per million input tokens, $0.55 per million output tokens, for prompts of up to 100,000 tokens |
-| Claude Sonnet 5.5, `au.` profile                  | $2.20 per million input tokens, $11 per million output tokens                                        |
-| Knowledge base                                    | $0.001 per retrieval; storage $5 per GB-month (well under $1 for the docs)                           |
-| Guardrail                                         | $0.10 to $0.15 per 1,000 text units, per policy; a text unit is up to 1,000 characters               |
-| Lambda, API Gateway, WAF, DynamoDB, records, logs | a few dollars a month together; WAF's web ACL and rules are most of it                               |
+| Item                                              | Price                                                                                                            |
+| ------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| Claude Haiku 5.5, `au.` profile                   | $0.11 per million input tokens, $0.55 per million output tokens, for prompts of up to 100,000 tokens             |
+| Claude Sonnet 5.5, `au.` profile                  | $2.20 per million input tokens, $11 per million output tokens                                                    |
+| Knowledge base                                    | $0.001 per retrieval; storage $5 per GB-month (well under $1 for the docs)                                       |
+| Guardrail                                         | $0.10 to $0.15 per 1,000 text units, per policy; a text unit is up to 1,000 characters                           |
+| Lambda, API Gateway, WAF, DynamoDB, records, logs | a few dollars a month together; WAF's web ACL and rules are most of it                                           |
+| Docs ingest pipeline                              | CodeBuild and CodePipeline minutes, only for a published release: a few minutes of builds each; not yet measured |
 
 | Use                                             | Tokens assumed                         | Cost each    | Within $48 a month       |
 | ----------------------------------------------- | -------------------------------------- | ------------ | ------------------------ |

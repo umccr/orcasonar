@@ -29,6 +29,11 @@
 # Nothing here starts an ingestion job: each object written or deleted under docs/ marks the index stale, and the
 # stateless stack's schedule starts one job within 15 minutes. The script ends with the commands to follow it.
 #
+# Every release umccr/frontend-unimelb publishes to docs.ccgcm.dev is also ingested, from the published commit, by the
+# stateless stack's docs ingest pipeline (infrastructure/stage/docs-ingest.ts). This script stays for the first upload,
+# before a site's next release, and for uploading by hand. It writes the same docs/<slug>/ prefixes from the local
+# checkouts, so it can put an older commit back than the pipeline last ingested: the site's next release corrects it.
+#
 # bash 3.2 (macOS) compatible: no associative arrays, mapfile or ${var,,}.
 set -euo pipefail
 
@@ -88,7 +93,8 @@ check_switch ALLOW_MASS_DELETE "$ALLOW_MASS_DELETE"
 check_switch BUILD_ONLY "$BUILD_ONLY"
 
 # The checkout, the variable that names it, and the GitHub repository of each site: the same slugs as
-# umccr/frontend-unimelb's lib/docs/infra/sites.ts, and so as docs.ccgcm.dev's paths.
+# umccr/frontend-unimelb's lib/docs/infra/sites.ts, and so as docs.ccgcm.dev's paths. The same sites and repositories
+# as INDEXED_SITES in infrastructure/stage/config.ts, which the pipeline ingests; test/docs-ingest.test.ts checks.
 site_source() {
   case "$1" in
     platform)
@@ -240,7 +246,7 @@ fi
 for slug in $selected; do
   prefix="docs/$slug/"
   remote="$(aws s3api list-objects-v2 --bucket "$INGEST_BUCKET" --prefix "$prefix" \
-    --query 'length(Contents || `[]`)' --output text 2>&1)" ||
+    --query 'length(Contents || `[]`)' --output json 2>&1)" ||
     fail "cannot list s3://$INGEST_BUCKET/$prefix ($remote)"
   [[ $remote =~ $NUMBER ]] || fail "cannot count the objects under s3://$INGEST_BUCKET/$prefix ($remote)"
   plan="$(aws s3 sync "$WORK/kb/$slug/" "s3://$INGEST_BUCKET/$prefix" --delete --dryrun --no-progress 2>&1)" ||
