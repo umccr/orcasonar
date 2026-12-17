@@ -10,6 +10,7 @@ import {
 import { z } from 'zod';
 import { ApiError, invalidRequest } from '../lib/errors';
 import type { Limit, Spend, SpendKeys, SpendStore } from '../services/budget';
+import type { DocsRelease, ReleaseGuard } from '../services/docs-ingest';
 import type { IngestState, StaleMark, StartedJob } from '../services/ingestion';
 import { HISTORY_TURNS } from '../services/prompt';
 import type { Turn } from '../services/prompt';
@@ -462,6 +463,43 @@ export class DynamoIngestState implements IngestState {
       if ((error as { name?: string }).name !== 'ConditionalCheckFailedException') {
         throw error;
       }
+    }
+  }
+}
+
+/**
+ * The newest release of each docs site that the dispatch function accepted, as `ingest`/`release#<slug>`, beside the
+ * ingestion state. Kept without expiry: a site's newest release must outlive any retry of an older one.
+ */
+export class DynamoReleaseGuard implements ReleaseGuard {
+  constructor(
+    private readonly client: DynamoDBDocumentClient,
+    private readonly tableName: string
+  ) {}
+
+  /** One conditional write: concurrent announcements of one site cannot both win with the older release. */
+  async accept(release: DocsRelease): Promise<boolean> {
+    try {
+      await this.client.send(
+        new UpdateCommand({
+          TableName: this.tableName,
+          Key: { pk: 'ingest', sk: `release#${release.slug}` },
+          UpdateExpression: 'SET #release = :release, #commit = :commit, #at = :at',
+          ConditionExpression: 'attribute_not_exists(#release) OR #release <= :release',
+          ExpressionAttributeNames: { '#release': 'release', '#commit': 'commit', '#at': 'at' },
+          ExpressionAttributeValues: {
+            ':release': release.release,
+            ':commit': release.commit,
+            ':at': new Date().toISOString(),
+          },
+        })
+      );
+      return true;
+    } catch (error) {
+      if ((error as { name?: string }).name === 'ConditionalCheckFailedException') {
+        return false;
+      }
+      throw error;
     }
   }
 }

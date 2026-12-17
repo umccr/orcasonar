@@ -262,6 +262,9 @@ importers:
       '@aws-sdk/client-bedrock-runtime':
         specifier: ^3.1172.0
         version: 3.1172.0
+      '@aws-sdk/client-codebuild':
+        specifier: ^3.1172.0
+        version: 3.1172.0
       '@aws-sdk/client-dynamodb':
         specifier: ^3.1172.0
         version: 3.1172.0
@@ -369,6 +372,10 @@ packages:
 
   '@aws-sdk/client-bedrock-runtime@3.1172.0':
     resolution: {integrity: sha512-yBaDQvzT93R2vCJ6xKSPhPVznO4Fgef9PmN2WHVr/VUEQbWOa6vpJAojVbDiJbzl2ShapE6lh+sSoMlaT4ZlJQ==}
+    engines: {node: '>=20.0.0'}
+
+  '@aws-sdk/client-codebuild@3.1172.0':
+    resolution: {integrity: sha512-NNU0+KWJZEuN/deTgnhgden6siedARqCtsZUfmax7PRgyL8MPDdd93ztjfxi/C+5D7e92AdkqZ+RjV7pTEQIUA==}
     engines: {node: '>=20.0.0'}
 
   '@aws-sdk/client-dynamodb@3.1172.0':
@@ -2949,6 +2956,17 @@ snapshots:
       '@aws-sdk/middleware-eventstream': 3.972.38
       '@aws-sdk/middleware-websocket': 3.972.66
       '@aws-sdk/token-providers': 3.1172.0
+      '@aws-sdk/types': 3.975.1
+      '@smithy/core': 3.41.0
+      '@smithy/fetch-http-handler': 5.8.1
+      '@smithy/node-http-handler': 4.14.2
+      '@smithy/types': 4.20.0
+      tslib: 2.8.1
+
+  '@aws-sdk/client-codebuild@3.1172.0':
+    dependencies:
+      '@aws-sdk/core': 3.981.0
+      '@aws-sdk/credential-provider-node': 3.972.97
       '@aws-sdk/types': 3.975.1
       '@smithy/core': 3.41.0
       '@smithy/fetch-http-handler': 5.8.1

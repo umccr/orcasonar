@@ -55,7 +55,8 @@ cdk-synth:
 
 # Export the docs sites from their local checkouts (committed HEAD) with the local docs-toolkit, and upload them to dev's
 # ingest bucket; the stack's schedule then starts an ingestion job within 15 minutes. Deploy Dev/OrcaSonarStatefulStack
-# first. See scripts/ingest-docs.sh and docs/deploy.md.
+# first. Each published release is also ingested by the docs ingest pipeline; this is for the first upload and by hand.
+# See scripts/ingest-docs.sh and docs/deploy.md.
 #   make ingest-dev                               every site
 #   make ingest-dev SITES=platform                one site
 #   make ingest-dev DRY_RUN=1                     export, then list what would change, uploading nothing

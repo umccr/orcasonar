@@ -68,8 +68,9 @@ export class OrcaSonarStatefulStack extends Stack {
       removalPolicy: props.removalPolicy,
     });
 
-    // Documents are uploaded under docs/<slug>/ by `make ingest-dev`, as an administrator of the account, through IAM:
-    // the bucket policy grants no one else. A pipeline that ingests later gets a grant of its own.
+    // Documents are written under docs/<slug>/ through IAM, and the bucket policy grants no one else: by the docs ingest
+    // pipeline's Ingest step, whose role the stateless stack grants docs/ only, and by `make ingest-dev`, as an
+    // administrator of the account.
     const ingestBucket = new Bucket(this, 'IngestBucket', {
       blockPublicAccess: BlockPublicAccess.BLOCK_ALL,
       encryption: BucketEncryption.KMS,

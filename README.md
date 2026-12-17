@@ -20,12 +20,15 @@ docs chat panel, the portal's apps ──HTTPS──▶ AWS WAF ─▶ API Gatew
                                                   ├─ /audit/* (audit group only) ─▶ audit Lambda ─▶ audit log (DynamoDB)
                                                   └─ /health, /schema/* ─▶ API Gateway itself: no token, no Lambda
 
-make ingest-dev ─▶ ingest bucket docs/<slug>/ ─▶ (every 15 minutes, if changed) ingestion job ─▶ knowledge base
+docs site published (frontend-unimelb) ─▶ event bus ─▶ dispatch Lambda ─▶ fetch build (clones the commit)
+  ─▶ docs ingest pipeline: export-kb, then sync ─┐
+make ingest-dev, by hand ───────────────────────┴▶ ingest bucket docs/<slug>/
+  ─▶ (every 15 minutes, if changed) ingestion job ─▶ knowledge base
 ```
 
 | Piece                                                                                                  | Where                                                                 |
 | ------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------- |
-| API, WAF, authorizer, functions, ingestion schedule, alarms, budget                                    | `OrcaSonarStatelessStack` (`infrastructure/stage/stateless-stack.ts`) |
+| API, WAF, authorizer, functions, docs ingest pipeline, ingestion schedule, alarms, budget              | `OrcaSonarStatelessStack` (`infrastructure/stage/stateless-stack.ts`) |
 | Sonar KMS key, ingest and records buckets, table, knowledge base, guardrail                            | `OrcaSonarStatefulStack` (`infrastructure/stage/stateful-stack.ts`)   |
 | The API and functions: Hono on Node.js 24                                                              | `app/`                                                                |
 | Two pipelines, one per stack, in the same account: dev, then prod after approval once prod is deployed | `infrastructure/toolchain/`                                           |
@@ -57,9 +60,10 @@ docs.umccr.org until prod is live here, and is then retired.
 | Interface     | Value                                                                                                                      |
 | ------------- | -------------------------------------------------------------------------------------------------------------------------- |
 | Ingest bucket | in SSM as `/orcasonar/<stage>/ingest-bucket-name`, which `make ingest-dev` reads                                           |
-| Writer        | `make ingest-dev`, run by an administrator of the account, under `docs/` only; the bucket policy grants no one else        |
+| Releases      | each publish announces itself on `orcasonar-docs-<stage>`, OrcaSonar's event bus, which accepts frontend-unimelb's account |
+| Writer        | the docs ingest pipeline, for the sites in `INDEXED_SITES`, and `make ingest-dev`, by hand; under `docs/` only             |
 | Documents     | `docs/<slug>/<path>.md`, each with `<path>.md.metadata.json`: `doc_id`, `site`, `title`, `url`, `commit`, `updated`        |
-| Citations     | link to the stage's docs site: `make ingest-dev` points the export's links at `https://docs.ccgcm.dev`                     |
+| Citations     | link to the stage's docs site: both writers point the export's links at it, `https://docs.ccgcm.dev` in dev                |
 | API URL       | `https://orcasonar.ccgcm.dev/api/v1` in dev, also in SSM as `/orcasonar/dev/api-url`; `SONAR_API_URLS` in frontend-unimelb |
 | CORS          | `docs.ccgcm.dev` and `portal.ccgcm.dev` in dev; `docs.ccgcm.org` and `portal.ccgcm.org` in prod                            |
 
@@ -88,8 +92,8 @@ curl -N -H 'Accept: text/event-stream' -H 'Content-Type: application/json' \
 ## Published site
 
 `docs/` is published at <https://docs.ccgcm.dev/orcasonar/>, and its pages are in the knowledge base the chat panel
-answers from. frontend-unimelb's `make publish-dev` publishes it, by hand, from the `orcasonar/main` checkout, and
-`make ingest-dev` here indexes the same commit. docs.umccr.org's own pipeline also keeps publishing each push to `main`
+answers from. frontend-unimelb publishes it, and the docs ingest pipeline here indexes each release it publishes, from
+the same commit ([deploy.md](docs/deploy.md#the-docs-ingest-pipeline)). docs.umccr.org's own pipeline also keeps publishing each push to `main`
 that changes `docs/` or `docs-site.yml`, its settings, at <https://docs.umccr.org/orcasonar/>, until that site is
 retired. [project.md](docs/project.md) is the front page, and a link from `docs/` to a file outside it opens the file
 on GitHub. To preview, install the docs toolkit

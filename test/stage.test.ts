@@ -509,10 +509,25 @@ describe('stateless stack', () => {
     expect(JSON.stringify(record['HostedZoneId'])).toContain('orcasonarproddnshostedzoneid');
     expect(JSON.stringify(record['AssumeRoleArn'])).toContain('orcasonarproddnsdelegationrolearn');
     template.resourceCountIs('AWS::Route53::RecordSet', 0);
-    const assuming = Object.values(template.findResources('AWS::IAM::Policy')).filter((policy) =>
-      JSON.stringify(policy).includes('sts:AssumeRole')
+    // The only role that may assume a role made outside this stack. The docs ingest pipeline's role assumes its own
+    // action roles, which are in this stack.
+    type Statement = { Action: string | string[]; Resource: unknown };
+    const localRole = (resource: unknown) => {
+      const [id, attribute] = (resource as { 'Fn::GetAtt'?: [string, string] })['Fn::GetAtt'] ?? [];
+      return attribute === 'Arn' && resources[id ?? '']?.Type === 'AWS::IAM::Role';
+    };
+    const assuming = Object.entries(template.findResources('AWS::IAM::Policy')).filter(
+      ([, policy]) =>
+        (
+          policy as { Properties: { PolicyDocument: { Statement: Statement[] } } }
+        ).Properties.PolicyDocument.Statement.some(
+          (statement) =>
+            [statement.Action].flat().includes('sts:AssumeRole') && !localRole(statement.Resource)
+        )
     );
-    expect(assuming).toHaveLength(1);
+    expect(assuming.map(([id]) => id)).toEqual([
+      expect.stringMatching(/^ApiAliascrossaccountrecordsethandlerrolePolicy/),
+    ]);
   });
 
   test('names the API and its WAF metric for the stage, which share an account', () => {
